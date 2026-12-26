@@ -21,3 +21,36 @@
 /craft-i18n
 /craft-fonts
 __pycache__/
+
+# Local CCMap drawings, previews and example scripts
+/Elmwood_Melbourne_Concept_20261025.dxf
+/Elmwood_Melbourne_Concept_20261025.pdf
+/Mack_Anthem_Exploded_Teardown_Study.dxf
+/aurora-55-classic-coupe.dxf
+/aurora-55-classic-coupe.png
+/examples/SLD-CADCraft.dwg
+/examples/SLD-Example.dwg
+/examples/locref99.lsp
+/examples/nbn-djl.lsp
+/kite-160-drone-concept.dxf
+/kite-160-drone-concept.png
+/officemap.dwg
+/officemap.dwg.cadcraft-map.json
+
+# Local Bessemer cadastre data and preparation scripts
+/outputs/bessemer-cadastre/address.json
+/outputs/bessemer-cadastre/address_item.json
+/outputs/bessemer-cadastre/address_meta.json
+/outputs/bessemer-cadastre/bessemer-300m-MGA2020-55.dxf
+/outputs/bessemer-cadastre/bessemer-300m-MGA2020-55.prj
+/outputs/bessemer-cadastre/commands.json
+/outputs/bessemer-cadastre/fetch_vicmap.py
+/outputs/bessemer-cadastre/nearby_addresses.json
+/outputs/bessemer-cadastre/parcel-register.csv
+/outputs/bessemer-cadastre/parcel_item.json
+/outputs/bessemer-cadastre/parcel_meta.json
+/outputs/bessemer-cadastre/parcels.json
+/outputs/bessemer-cadastre/prepare_map.py
+/outputs/bessemer-cadastre/roads.json
+/outputs/bessemer-cadastre/summary.json
+/outputs/bessemer-cadastre/transport_meta.json
