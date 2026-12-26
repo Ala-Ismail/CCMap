@@ -124,7 +124,9 @@ reached", malformed source is a reader error, and every built-in checks its argu
 - **Drawing:** `command` (also `command-s`, `vl-cmdf`) with `pause`, entity names and `entsel`
   lists at prompts picking one object (a bare name picks at its DXF group 10 point, as in AutoCAD),
   a command left open for the next call, and `(command)` to cancel; `getvar setvar`; `entget entmake entmod entdel entlast
-  entnext entupd handent regapp`; `ssget` (modes X, L, P, I, W, C, F, WP, CP, a point, or the user
+  entnext entupd handent regapp`; `cadcraft-insert` (a CADCraft extension: insert a block without
+  prompts), `cadcraft-dynamic-set` (set an editable dynamic-block property) and
+  `cadcraft-dynamic-set-state` (find and set a property by one of its allowed values); `ssget` (modes X, L, P, I, W, C, F, WP, CP, a point, or the user
   selecting; filters with wildcards and `-4` operators) `ssadd ssdel sslength ssname ssmemb
   sssetfirst ssgetfirst`; `tblsearch tblnext` (LAYER, LTYPE, STYLE, BLOCK, DIMSTYLE, APPID);
   `namedobjdict dictsearch dictnext tblobjname`, with `entget` and `handent` of the non-graphic

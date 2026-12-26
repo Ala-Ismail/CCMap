@@ -1443,6 +1443,57 @@ pub fn entupd(ctx: &mut Ctx<'_>, a: Vec<Value>) -> Result<Flow, LispError> {
     Ok(Flow::Value(if ctx.s.doc().is_ok_and(|d| d.entity(h).is_some()) { Value::Ename(h) } else { Value::Nil }))
 }
 
+/// `(cadcraft-insert name point)`: insert a block at `point` with unit scale and zero rotation.
+/// This non-interactive CADCraft extension uses default attribute values and returns its entity name.
+pub fn insert(ctx: &mut Ctx<'_>, a: Vec<Value>) -> Result<Flow, LispError> {
+    arity(&a, 2, 2)?;
+    let name = string(&a[0])?;
+    let p = a[1].as_point().ok_or_else(|| LispError::bad_arg("pointp", &a[1]))?;
+    let h = crate::cmd::blocks::insert(ctx.s, &name, Vec2::new(p[0], p[1]), 1.0, 0.0, &serde_json::Map::new())
+        .map_err(|e| LispError::new(e.to_string()))?;
+    Ok(Flow::Value(Value::Ename(h)))
+}
+
+/// `(cadcraft-dynamic-set ename property value)`: set an editable dynamic-block custom
+/// property. This is a CADCraft extension because the Visual LISP ActiveX API is not present.
+pub fn dynamic_set(ctx: &mut Ctx<'_>, a: Vec<Value>) -> Result<Flow, LispError> {
+    arity(&a, 3, 3)?;
+    let h = ename(&a[0])?;
+    let property = string(&a[1])?;
+    let value = string(&a[2])?;
+    dynamic_set_property(ctx, h, &property, &value)
+}
+
+fn dynamic_set_property(ctx: &mut Ctx<'_>, h: Handle, property: &str, value: &str) -> Result<Flow, LispError> {
+    crate::cmd::blocks::run_reference_set(
+        ctx.s,
+        &serde_json::json!({
+            "handle": h.hex(),
+            "name": property,
+            "value": value,
+        }),
+    )
+    .map_err(|e| LispError::new(e.to_string()))?;
+    Ok(Flow::Value(Value::Ename(h)))
+}
+
+/// `(cadcraft-dynamic-set-state ename state)`: set the one editable dynamic property whose
+/// choices include `state`. This avoids depending on a block author's property-label choice.
+pub fn dynamic_set_state(ctx: &mut Ctx<'_>, a: Vec<Value>) -> Result<Flow, LispError> {
+    arity(&a, 2, 2)?;
+    let h = ename(&a[0])?;
+    let state = string(&a[1])?;
+    let props =
+        cadcraft_doc::dynblock::custom_properties(ctx.s.doc().map_err(|e| LispError::new(e.to_string()))?, h).map(|(_, p)| p).unwrap_or_default();
+    let candidates: Vec<&str> =
+        props.iter().filter(|p| p.editable && p.choices.iter().any(|v| v.eq_ignore_ascii_case(&state))).map(|p| p.name.as_str()).collect();
+    match candidates.as_slice() {
+        [property] => dynamic_set_property(ctx, h, property, &state),
+        [] => Err(LispError::new(format!("no editable dynamic property accepts \"{state}\""))),
+        _ => Err(LispError::new(format!("more than one dynamic property accepts \"{state}\": {}", candidates.join(", ")))),
+    }
+}
+
 /// `(entdel ename)`: delete an entity, or bring back one this routine's drawing deleted.
 pub fn entdel(ctx: &mut Ctx<'_>, a: Vec<Value>) -> Result<Flow, LispError> {
     use crate::cmd::blocks::roomtag;

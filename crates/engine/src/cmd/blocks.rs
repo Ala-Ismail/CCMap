@@ -608,7 +608,7 @@ fn run_reference(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Change a custom property of a dynamic block reference (one undo step).
-fn run_reference_set(s: &mut Session, p: &Value) -> Result<Value> {
+pub(crate) fn run_reference_set(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "blocks.reference.set";
     let h = super::curves::handle_param(p, "handle").ok_or_else(|| bad(cmd, "`handle` is required"))?;
     let name = str_param(p, "name").ok_or_else(|| bad(cmd, "`name` is required"))?;

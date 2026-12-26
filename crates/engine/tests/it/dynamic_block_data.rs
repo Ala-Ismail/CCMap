@@ -178,3 +178,12 @@ fn a_dynamic_block_references_attributes_are_edited_and_refedit_says_why_not() {
     let e = s.execute("refedit", &json!({ "handles": [insert.hex()] })).unwrap_err().to_string();
     assert!(e.contains("\"Door\" is a dynamic block") && e.contains("BEDIT"), "{e}");
 }
+
+#[test]
+fn lisp_can_set_an_editable_dynamic_block_property() {
+    let mut s = session();
+    s.lisp_eval("(setq ref (cadcraft-insert \"Door\" '(5 0))) (cadcraft-dynamic-set-state ref \"Closed\")", false, true, Vec::new()).unwrap();
+    let insert = s.doc().unwrap().model.handles().last().unwrap().hex();
+    let r = s.execute("blocks.reference", &json!({ "handle": insert })).unwrap();
+    assert_eq!(r["properties"][0]["value"], "Closed");
+}
