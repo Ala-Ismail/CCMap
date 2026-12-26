@@ -30,12 +30,12 @@ pub enum PaintStatus {
 /// registration, so survey coordinates remain numerically unchanged; this does not use (0, 0) as
 /// a control point. Anchor-based alignment remains a separate optional command workflow.
 pub fn crs_dialog(app: &mut crate::CadApp, ctx: &egui::Context, open: &mut bool) {
-    let id = egui::Id::new("map_crs_selection");
+    let id = egui::Id::unique("map_crs_selection");
     let current = app.session.state().ok().and_then(|state| state.map.registration).map(|registration| registration.crs().epsg().to_owned());
     let mut selected = ctx.data_mut(|data| data.get_temp::<String>(id)).or(current).unwrap_or_default();
     let mut apply = false;
     let mut close = false;
-    egui::Window::new("Set Map CRS").id(egui::Id::new("Set Map CRS")).open(open).collapsible(false).resizable(false).default_width(320.0).show(
+    egui::Window::new("Set Map CRS").id(egui::Id::unique("Set Map CRS")).open(open).collapsible(false).resizable(false).default_width(320.0).show(
         ctx,
         |ui| {
             ui.label("Select the coordinate reference system already used by this drawing.");
@@ -80,9 +80,9 @@ pub fn crs_dialog(app: &mut crate::CadApp, ctx: &egui::Context, open: &mut bool)
 /// Enter a user-owned Google Maps key, optionally saving it in the current OS user's credential
 /// store. The credential is never included in the profile JSON, drawing sidecar, or repository.
 pub fn google_key_dialog(app: &mut crate::CadApp, ctx: &egui::Context, open: &mut bool) {
-    let id = egui::Id::new("map_google_api_key_entry");
-    let remember_id = egui::Id::new("map_google_api_key_remember");
-    let error_id = egui::Id::new("map_google_api_key_error");
+    let id = egui::Id::unique("map_google_api_key_entry");
+    let remember_id = egui::Id::unique("map_google_api_key_remember");
+    let error_id = egui::Id::unique("map_google_api_key_error");
     let mut key = ctx.data_mut(|data| data.get_temp::<String>(id)).unwrap_or_default();
     let can_remember = crate::map_tiles::GoogleTileCache::can_remember_key();
     let mut remember =
@@ -92,7 +92,7 @@ pub fn google_key_dialog(app: &mut crate::CadApp, ctx: &egui::Context, open: &mu
     let mut clear = false;
     let mut close = false;
     egui::Window::new("Google Maps Satellite")
-        .id(egui::Id::new("Google Maps Satellite"))
+        .id(egui::Id::unique("Google Maps Satellite"))
         .open(open)
         .collapsible(false)
         .resizable(false)
@@ -204,9 +204,9 @@ pub fn google_key_dialog(app: &mut crate::CadApp, ctx: &egui::Context, open: &mu
 /// Set a user-owned ArcGIS Location Platform key for Esri imagery and label tile requests.
 /// Remembering is opt-in and stores it only in the current OS user's credential store.
 pub fn esri_key_dialog(app: &mut crate::CadApp, ctx: &egui::Context, open: &mut bool) {
-    let id = egui::Id::new("map_esri_api_key_entry");
-    let remember_id = egui::Id::new("map_esri_api_key_remember");
-    let error_id = egui::Id::new("map_esri_api_key_error");
+    let id = egui::Id::unique("map_esri_api_key_entry");
+    let remember_id = egui::Id::unique("map_esri_api_key_remember");
+    let error_id = egui::Id::unique("map_esri_api_key_error");
     let mut key = ctx.data_mut(|data| data.get_temp::<String>(id)).unwrap_or_default();
     let can_remember = crate::map_tiles::EsriTileCache::can_remember_key();
     let mut remember =
@@ -216,7 +216,7 @@ pub fn esri_key_dialog(app: &mut crate::CadApp, ctx: &egui::Context, open: &mut 
     let mut clear = false;
     let mut close = false;
     egui::Window::new("Esri World Imagery with Labels")
-        .id(egui::Id::new("Esri World Imagery with Labels"))
+        .id(egui::Id::unique("Esri World Imagery with Labels"))
         .open(open)
         .collapsible(false)
         .resizable(false)
@@ -473,17 +473,21 @@ fn paint_tile(
     true
 }
 
-pub fn paint_overlay(
-    painter: &Painter,
-    clip: Rect,
-    status: PaintStatus,
-    google_attribution: Option<&str>,
-    google_request_status: &str,
-    google_diagnostic: Option<&str>,
-    esri_attribution: Option<&str>,
-    esri_request_status: &str,
-    esri_diagnostic: Option<&str>,
-) {
+pub fn paint_overlay(app: &crate::CadApp, painter: &Painter, clip: Rect, status: PaintStatus) {
+    if status == PaintStatus::Off {
+        return;
+    }
+    let google_diagnostic =
+        app.session.state().ok().filter(|state| state.map.mode == cadcraft_map::MapMode::Satellite).map(|_| app.google_map_tiles.diagnostic());
+    let esri_diagnostic =
+        app.session.state().ok().filter(|state| state.map.mode == cadcraft_map::MapMode::EsriSatellite).map(|_| app.esri_map_tiles.diagnostic());
+    let esri_attribution = app.esri_map_tiles.attribution();
+    let google_attribution = app.google_map_tiles.attribution();
+    let google_request_status = app.google_map_tiles.request_status();
+    let esri_request_status = app.esri_map_tiles.request_status();
+    let esri_attribution = Some(esri_attribution.as_str());
+    let google_diagnostic = google_diagnostic.as_deref();
+    let esri_diagnostic = esri_diagnostic.as_deref();
     let message = match status {
         PaintStatus::Off => return,
         PaintStatus::GeoreferenceRequired => "Map: georeference required",
@@ -626,7 +630,7 @@ mod tests {
         let mut session = Session::new();
         let context = Context::default();
         let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 600.0));
-        let xf = Xf { rect: clip, center: Vec2::ZERO, scale: 1.0 };
+        let xf = Xf { rect: clip, center: Vec2::ZERO, scale: 1.0, twist: 0.0 };
         let mut cache = TileCache::default();
         let mut google_cache = crate::map_tiles::GoogleTileCache::default();
         let mut status = PaintStatus::InvalidRegistration;
@@ -659,7 +663,7 @@ mod tests {
         assert!(session.execute("map.georef.set", &json!({"crs":"EPSG:7855", "drawingAnchor":[0,0], "projectAnchor":[320000,5813000]}),).is_ok());
         let context = Context::default();
         let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 600.0));
-        let xf = Xf { rect: clip, center: Vec2::ZERO, scale: 4.0 };
+        let xf = Xf { rect: clip, center: Vec2::ZERO, scale: 4.0, twist: 0.0 };
         let mut cache = TileCache::default();
         let mut google_cache = crate::map_tiles::GoogleTileCache::default();
         let mut status = PaintStatus::InvalidRegistration;
@@ -681,7 +685,7 @@ mod tests {
         assert!(session.execute("map.georef.set", &json!({"crs":"EPSG:7855", "drawingAnchor":[0,0], "projectAnchor":[320000,5813000]})).is_ok());
         let context = Context::default();
         let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 600.0));
-        let xf = Xf { rect: clip, center: Vec2::ZERO, scale: 4.0 };
+        let xf = Xf { rect: clip, center: Vec2::ZERO, scale: 4.0, twist: 0.0 };
         let mut cache = TileCache::default();
         let mut google_cache = crate::map_tiles::GoogleTileCache::default();
         assert!(google_cache.set_api_key(Some("AIza_test_key-123".to_owned())).is_ok());
@@ -702,7 +706,7 @@ mod tests {
         assert!(session.execute("map.georef.set", &json!({"crs":"EPSG:7855", "drawingAnchor":[0,0], "projectAnchor":[320000,5813000]})).is_ok());
         let context = Context::default();
         let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 600.0));
-        let xf = Xf { rect: clip, center: Vec2::ZERO, scale: 4.0 };
+        let xf = Xf { rect: clip, center: Vec2::ZERO, scale: 4.0, twist: 0.0 };
         let mut cache = TileCache::default();
         let mut google_cache = crate::map_tiles::GoogleTileCache::default();
         let mut esri_cache = crate::map_tiles::EsriTileCache::default();
