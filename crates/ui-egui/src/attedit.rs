@@ -1,6 +1,6 @@
 //! The Attribute Editor dialog: ATTEDIT / EATTEDIT typed or started
 //! from a menu while one block reference with attributes is selected. It lists each attribute's
-//! tag, prompt and value; Apply and OK run `attedit {handle, at}` with the values changed (one
+//! tag, prompt, value and appearance. Apply and OK send the changed fields to ATTEDIT (one
 //! undo step each). With nothing suitable selected ATTEDIT asks at the command line instead, and
 //! JSON calls never open the dialog.
 
@@ -9,6 +9,9 @@ use egui::{RichText, vec2};
 use serde_json::{Map, Value, json};
 
 use crate::CadApp;
+use crate::palettes::{pick_menu_named, prop_row};
+use cadcraft_engine::doc::color::Color;
+
 use crate::theme::Tokens;
 
 /// One attribute row: what the drawing had when the dialog opened, and what is typed now.
@@ -30,16 +33,156 @@ pub struct Row {
 
 impl Row {
     /// Whether `a` is still the attribute this row was loaded from: the whole stored attribute must
-    /// be equal, so a property the dialog doesn't show (text height, rotation, justification,
-    /// style, the attribute's own overrides) tells a reordered one apart too.
+    /// be equal, including properties such as justification and alignment.
     fn is(&self, a: &cadcraft_engine::AttributeRow) -> bool {
         self.record == a.record
     }
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    #[default]
+    Attribute,
+    Text,
+    Properties,
+}
+
+#[derive(Clone, PartialEq)]
+struct Fields {
+    layer: String,
+    color: Color,
+    style: String,
+    height: String,
+    degrees: String,
+}
+
+impl Fields {
+    fn read(d: &Drawing, h: Handle, index: usize, a: &cadcraft_engine::doc::Attrib) -> Self {
+        let (layer, color) = cadcraft_engine::attribute_properties(d, h, index).unwrap_or_else(|| ("0".into(), Color::ByLayer));
+        let (style, height, rotation) = if let Some(m) = &a.multiline {
+            (&m.mtext.style, m.mtext.height, m.mtext.rotation)
+        } else {
+            (&a.text.style, a.text.height, a.text.rotation)
+        };
+        Self { layer, color, style: style.clone(), height: height.to_string(), degrees: rotation.to_degrees().to_string() }
+    }
+
+    // Send only intentional changes. In particular, displaying an inherited
+    // layer must never pin the attribute to that layer on a value-only edit.
+    fn changes(&self, old: &Self) -> Value {
+        let mut out = json!({});
+        if old.layer != self.layer {
+            out["layer"] = json!(self.layer);
+        }
+        if old.color != self.color {
+            out["color"] = json!(self.color.name());
+        }
+        if old.style != self.style {
+            out["style"] = json!(self.style);
+        }
+        for (key, original, input) in [("height", &old.height, &self.height), ("rotation", &old.degrees, &self.degrees)] {
+            if original != input {
+                // Preserve invalid input for command validation and feedback.
+                out[key] = input.trim().parse::<f64>().ok().filter(|v| v.is_finite()).map_or_else(|| json!(input), |v| json!(v));
+            }
+        }
+        out
+    }
+
+    fn properties(&mut self, ui: &mut egui::Ui, d: &Drawing, h: Handle) {
+        prop_row(ui, "Layer", |ui| {
+            if let Some(layer) = pick_menu_named(ui, "Layer", &self.layer, d.layers.iter().map(|l| l.name.clone())) {
+                self.layer = layer;
+            }
+        });
+        prop_row(ui, "Color", |ui| {
+            let layer_color = |name: &str| d.layer(name).map_or(Color::WHITE, |l| l.color);
+            let block = d.entity(h).map_or(Color::WHITE, |e| Color::True(e.common.color.resolve(layer_color(&e.common.layer), Color::WHITE)));
+            let rgb = self.color.resolve(layer_color(&self.layer), block);
+            let id = ui.scope_id().with("attribute-color");
+            let width = (ui.available_width() - 10.0).clamp(50.0, 260.0);
+            if let Some(color) = crate::layers::color_button_resolved(ui, id, self.color, rgb, &self.color.name(), true, width) {
+                self.color = color;
+            }
+        });
+    }
+
+    fn text_options(&mut self, ui: &mut egui::Ui, d: &Drawing) {
+        prop_row(ui, "Text Style", |ui| {
+            if let Some(style) = pick_menu_named(ui, "Text Style", &self.style, d.text_styles.iter().map(|s| s.name.clone())) {
+                self.style = style;
+            }
+        });
+        for (label, text) in [("Height", &mut self.height), ("Rotation (degrees)", &mut self.degrees)] {
+            prop_row(ui, label, |ui| {
+                ui.add(egui::TextEdit::singleline(text).desired_width((ui.available_width() - 10.0).clamp(40.0, 160.0)));
+            });
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Draft {
+    original: Fields,
+    fields: Fields,
+}
+
+impl Draft {
+    fn new(original: Fields) -> Self {
+        Self { fields: original.clone(), original }
+    }
+    fn dirty(&self) -> bool {
+        self.fields != self.original
+    }
+}
+
+// Keep a palette edit tied to the complete attribute, including repeated tags.
+#[derive(Clone)]
+struct Pending {
+    record: cadcraft_engine::doc::Attrib,
+    draft: Draft,
+}
+
+pub(crate) fn palette_fields(
+    ui: &mut egui::Ui,
+    d: &Drawing,
+    h: Handle,
+    index: usize,
+    a: &cadcraft_engine::AttributeRow,
+    stale: &mut bool,
+) -> Option<Value> {
+    let id = ui.scope_id().with("attribute-fields");
+    let current = Fields::read(d, h, index, &a.record);
+    let mut pending = ui
+        .data_mut(|data| data.remove_temp::<Option<Pending>>(id).flatten())
+        .unwrap_or_else(|| Pending { record: a.record.clone(), draft: Draft::new(current.clone()) });
+    if pending.record != a.record || pending.draft.original != current {
+        *stale |= pending.draft.dirty();
+        return None;
+    }
+    let draft = &mut pending.draft;
+    draft.fields.properties(ui, d, h);
+    draft.fields.text_options(ui, d);
+    let mut result = None;
+    ui.horizontal(|ui| {
+        if ui.add_enabled(draft.dirty(), egui::Button::new(crate::tl!("Apply"))).clicked() {
+            result = Some(draft.fields.changes(&draft.original));
+        }
+        if ui.add_enabled(draft.dirty(), egui::Button::new(crate::tl!("Reset"))).clicked() {
+            draft.fields.clone_from(&draft.original);
+        }
+    });
+    if result.is_none() {
+        ui.data_mut(|data| data.insert_temp(id, Some(pending)));
+    }
+    result
+}
+
 /// The dialog's state while it is open.
 #[derive(Default)]
 pub struct State {
+    tab: Tab,
+    drafts: Vec<Draft>,
     /// The block reference edited.
     pub handle: Option<Handle>,
     /// The drawing it is in (`DocState::uid`): handles repeat across drawings, and the dialog
@@ -81,7 +224,7 @@ fn block_name(d: &Drawing, h: Handle) -> String {
 /// Load the rows of block reference `h`.
 fn load(app: &mut CadApp, h: Handle) {
     let Ok(st) = app.session.state() else { return };
-    let rows = cadcraft_engine::attributes(&st.doc, h)
+    let rows: Vec<Row> = cadcraft_engine::attributes(&st.doc, h)
         .into_iter()
         .map(|a| Row {
             typed: a.value.clone(),
@@ -94,8 +237,19 @@ fn load(app: &mut CadApp, h: Handle) {
             record: a.record,
         })
         .collect();
-    let current = app.attedit.current;
-    app.attedit = State { handle: Some(h), doc: Some(st.uid), block: block_name(&st.doc, h), rows, current, focus: false, error: None };
+    let current = app.attedit.current.filter(|i| rows.get(*i).is_some_and(|r| r.editable)).or_else(|| rows.iter().position(|r| r.editable));
+    let drafts = rows.iter().enumerate().map(|(i, r)| Draft::new(Fields::read(&st.doc, h, i, &r.record))).collect();
+    app.attedit = State {
+        tab: app.attedit.tab,
+        drafts,
+        handle: Some(h),
+        doc: Some(st.uid),
+        block: block_name(&st.doc, h),
+        rows,
+        current,
+        focus: false,
+        error: None,
+    };
 }
 
 /// Open the dialog on block reference `h` of the active drawing, with attribute `current` (an
@@ -110,6 +264,7 @@ pub fn open(app: &mut CadApp, h: Handle, current: Option<usize>) -> bool {
     let attribs = cadcraft_engine::attributes(&st.doc, h);
     let Some(first) = attribs.iter().position(|a| a.editable) else { return false };
     let current = current.filter(|i| attribs.get(*i).is_some_and(|a| a.editable)).unwrap_or(first);
+    app.attedit.tab = Tab::Attribute;
     app.attedit.current = Some(current);
     load(app, h);
     app.attedit.focus = true;
@@ -154,14 +309,22 @@ fn changed(rows: &[Row]) -> Map<String, Value> {
 fn rows_unchanged(app: &CadApp, h: Handle) -> bool {
     let Ok(st) = app.session.state() else { return false };
     let now = cadcraft_engine::attributes(&st.doc, h);
-    now.len() == app.attedit.rows.len() && now.iter().zip(&app.attedit.rows).all(|(a, r)| r.is(a))
+    now.len() == app.attedit.rows.len()
+        && now
+            .iter()
+            .zip(&app.attedit.rows)
+            .zip(&app.attedit.drafts)
+            .enumerate()
+            .all(|(i, ((a, r), draft))| r.is(a) && (!draft.dirty() || Fields::read(&st.doc, h, i, &a.record) == draft.original))
 }
 
 /// Apply: run `attedit` with the changed values; true when it went through (or nothing changed).
 pub fn apply(app: &mut CadApp) -> bool {
     let Some(h) = edited(app) else { return false };
     let values = changed(&app.attedit.rows);
-    if values.is_empty() {
+    let properties: Map<String, Value> =
+        app.attedit.drafts.iter().enumerate().filter(|(_, d)| d.dirty()).map(|(i, d)| (i.to_string(), d.fields.changes(&d.original))).collect();
+    if values.is_empty() && properties.is_empty() {
         return true;
     }
     if !rows_unchanged(app, h) {
@@ -174,7 +337,7 @@ pub fn apply(app: &mut CadApp) -> bool {
         app.attedit.error = Some(msg);
         return false;
     }
-    match app.run("attedit", json!({ "handle": h.hex(), "at": values })) {
+    match app.run("attedit", json!({ "handle": h.hex(), "at": values,"properties":properties })) {
         Ok(_) => {
             load(app, h);
             true
@@ -189,10 +352,10 @@ pub fn apply(app: &mut CadApp) -> bool {
 pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
     // The reference went away (undo, erase from the command line) or another drawing is active:
     // nothing to edit.
-    if edited(app).is_none() {
+    let (Some(h), Ok(d)) = (edited(app), app.session.doc()) else {
         *open = false;
         return;
-    }
+    };
     let t = Tokens::get();
     let mut choice: Option<&str> = None;
     let st = &mut app.attedit;
@@ -210,45 +373,73 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
                 ui.label(&st.block);
             });
             ui.add_space(6.0);
-            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                egui::Grid::new("attedit-rows").num_columns(3).striped(true).spacing(vec2(12.0, 4.0)).show(ui, |ui| {
-                    ui.label(RichText::new(crate::tl!("Tag")).color(t.text_dim));
-                    ui.label(RichText::new(crate::tl!("Prompt")).color(t.text_dim));
-                    ui.label(RichText::new(crate::tl!("Value")).color(t.text_dim));
-                    ui.end_row();
-                    for (i, r) in st.rows.iter_mut().enumerate() {
-                        let current = st.current == Some(i);
-                        let tag = if r.invisible { format!("{} ({})", r.tag, crate::i18n::t("invisible")) } else { r.tag.clone() };
-                        let tag_label = ui.label(if current { RichText::new(tag).strong() } else { RichText::new(tag) });
-                        ui.label(crate::attentry::prompt_label(&r.tag, &r.prompt));
-                        let edit = if r.multiline || r.value.contains(['\n', '\r']) {
-                            egui::TextEdit::multiline(&mut r.typed).desired_rows(2)
-                        } else {
-                            egui::TextEdit::singleline(&mut r.typed)
-                        };
-                        let resp = ui.add_enabled(r.editable, edit.desired_width(220.0)).labelled_by(tag_label.id);
-                        if resp.has_focus() {
-                            st.current = Some(i);
-                        }
-                        if current && st.focus {
-                            resp.request_focus();
-                            resp.scroll_to_me(Some(egui::Align::Center));
-                            st.focus = false;
-                        }
-                        if !r.editable {
-                            let _ = resp.on_disabled_hover_text(crate::tl!("Constant"));
-                        }
-                        ui.end_row();
-                    }
-                });
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut st.tab, Tab::Attribute, crate::tl!("Attribute"));
+                ui.selectable_value(&mut st.tab, Tab::Text, crate::tl!("Text Options"));
+                ui.selectable_value(&mut st.tab, Tab::Properties, crate::tl!("Properties"));
             });
+            ui.separator();
+            if st.tab != Tab::Attribute {
+                let name = |i: usize, r: &Row| format!("{}. {}", i + 1, r.tag);
+                if let Some(i) = st.current
+                    && let Some(r) = st.rows.get(i)
+                {
+                    egui::ComboBox::from_label(crate::tl!("Current attribute")).selected_text(name(i, r)).show_ui(ui, |ui| {
+                        for (i, r) in st.rows.iter().enumerate().filter(|(_, r)| r.editable) {
+                            ui.selectable_value(&mut st.current, Some(i), name(i, r));
+                        }
+                    });
+                }
+                if let Some(i) = st.current
+                    && let Some(draft) = st.drafts.get_mut(i)
+                {
+                    ui.push_id((st.doc, h, i), |ui| match st.tab {
+                        Tab::Properties => draft.fields.properties(ui, d, h),
+                        Tab::Text => draft.fields.text_options(ui, d),
+                        Tab::Attribute => {}
+                    });
+                }
+            } else {
+                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                    egui::Grid::new("attedit-rows").num_columns(3).striped(true).spacing(vec2(12.0, 4.0)).show(ui, |ui| {
+                        ui.label(RichText::new(crate::tl!("Tag")).color(t.text_dim));
+                        ui.label(RichText::new(crate::tl!("Prompt")).color(t.text_dim));
+                        ui.label(RichText::new(crate::tl!("Value")).color(t.text_dim));
+                        ui.end_row();
+                        for (i, r) in st.rows.iter_mut().enumerate() {
+                            let current = st.current == Some(i);
+                            let tag = if r.invisible { format!("{} ({})", r.tag, crate::i18n::t("invisible")) } else { r.tag.clone() };
+                            let tag_label = ui.label(if current { RichText::new(tag).strong() } else { RichText::new(tag) });
+                            ui.label(crate::attentry::prompt_label(&r.tag, &r.prompt));
+                            let edit = if r.multiline || r.value.contains(['\n', '\r']) {
+                                egui::TextEdit::multiline(&mut r.typed).desired_rows(2)
+                            } else {
+                                egui::TextEdit::singleline(&mut r.typed)
+                            };
+                            let resp = ui.add_enabled(r.editable, edit.desired_width(220.0)).labelled_by(tag_label.id);
+                            if resp.has_focus() {
+                                st.current = Some(i);
+                            }
+                            if current && st.focus {
+                                resp.request_focus();
+                                resp.scroll_to_me(Some(egui::Align::Center));
+                                st.focus = false;
+                            }
+                            if !r.editable {
+                                let _ = resp.on_disabled_hover_text(crate::tl!("Constant"));
+                            }
+                            ui.end_row();
+                        }
+                    });
+                });
+            }
             if let Some(e) = &st.error {
                 ui.add_space(4.0);
                 ui.colored_label(t.warn, e);
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                let dirty = !changed(&st.rows).is_empty();
+                let dirty = !changed(&st.rows).is_empty() || st.drafts.iter().any(Draft::dirty);
                 if ui.button(crate::tl!("OK")).clicked() {
                     choice = Some("ok");
                 }

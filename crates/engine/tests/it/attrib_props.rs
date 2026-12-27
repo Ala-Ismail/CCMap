@@ -150,3 +150,45 @@ fn find_text_filters_by_the_layer_it_reports() {
     // The reference is on layer 0, but the attribute is not.
     assert!(rows(&mut s, "0").iter().all(|t| t["type"] != "Attribute"));
 }
+
+#[test]
+fn indexed_properties_are_atomic_with_values_and_undo_together() {
+    let (mut s, h) = setup();
+    let before = cadcraft_engine::attributes(s.doc().unwrap(), h);
+    let row = before.iter().position(|a| a.tag == "T").unwrap();
+    let other = 1 - row;
+    for bad in [json!({"layer":"missing"}), json!({"color":"999"}), json!({"height":-1}), json!({"rotation":"oops"}), json!({"style":"missing"})] {
+        assert!(
+            s.execute(
+                "attedit",
+                &json!({"handle":h.hex(),"at":{row.to_string():"changed"},
+            "properties":{row.to_string():{"color":"5"},other.to_string():bad}})
+            )
+            .is_err()
+        );
+        assert_eq!(cadcraft_engine::attributes(s.doc().unwrap(), h), before);
+    }
+    let result = s
+        .execute(
+            "attedit",
+            &json!({"handle":h.hex(),"at":{row.to_string():"changed"},
+        "properties":{row.to_string():{"layer":"a","color":"#0080ff","height":3.5,"rotation":90,"style":"Standard"}}}),
+        )
+        .unwrap();
+    assert_eq!(result["changed"], 1);
+    let after = cadcraft_engine::attributes(s.doc().unwrap(), h);
+    assert_eq!(after[other], before[other]);
+    assert_eq!(after[row].value, "changed");
+    assert_eq!(after[row].record.text.height, 3.5);
+    assert!((after[row].record.text.rotation.to_degrees() - 90.0).abs() < 1e-9);
+    assert_eq!(cadcraft_engine::attribute_properties(s.doc().unwrap(), h, row), Some(("A".into(), Color::True(Rgb(0, 128, 255)))));
+    assert!(drawn_in(&s, Rgb(0, 128, 255)));
+    s.cmdline("U").unwrap();
+    assert_eq!(cadcraft_engine::attributes(s.doc().unwrap(), h), before);
+    s.cmdline("REDO").unwrap();
+    assert_eq!(cadcraft_engine::attributes(s.doc().unwrap(), h), after);
+    for color in ["ByLayer", "ByBlock", "Color 150"] {
+        s.execute("attedit", &json!({"handle":h.hex(),"properties":{row.to_string():{"color":color}}})).unwrap();
+        assert_eq!(props(&s, h, "T").color, Color::parse(color));
+    }
+}

@@ -263,3 +263,51 @@ only until the drawing changes, after which the old name finds nothing. These li
 The AutoLISP conformance corpus (#648) lives in its own repository. Point `CADCRAFT_LISP_CORPUS`
 at it and run `cargo test -p cadcraft-engine --test it lisp_corpus::`; without the variable the test
 says it was skipped.
+
+## Command observers and pattern matching
+
+`(vlr-command-reactor data '((:vlr-commandWillStart . started) (:vlr-commandEnded . ended) (:vlr-commandCancelled . cancelled) (:vlr-commandFailed . failed)))`
+registers named callbacks for native commands on the command line in this drawing.
+Supply one or more event pairs. The result is an integer identifier. Each function takes
+that identifier and a list containing the canonical uppercase command name. Use
+`(vlr-data id)` to read the data and `(vlr-remove id)` before registering again on reload.
+Registrations expire when the drawing closes. Limit 128 registrations per drawing.
+
+Callbacks run synchronously without prompts. Calls to `command` in a callback raise an
+error to prevent recursion. Events from commands issued inside a LISP routine are delivered
+in order when the evaluator is free (up to 4096 pending notifications). The start event
+for such a command can therefore arrive after its drawing edits. Direct JSON execution
+does not go through the command line. Observers do not read the system clipboard.
+
+- `(cadcraft-regex-match pattern text [flags])` returns the first match as a list of
+  the matched text and captures in numerical order. An unmatched group gives nil and
+  an empty capture gives an empty string. No match gives nil.
+- `(cadcraft-regex-findall pattern text [flags])` returns all non-overlapping match lists.
+- `(cadcraft-regex-replace pattern replacement text [flags])` replaces the first match.
+  Use $0 for the whole match, $1 and up for groups, and $$ for a literal dollar.
+- The optional flags string accepts i (ignore case), m (multiline anchors) and g (global
+  replacement). Patterns follow Rust regex syntax without lookaround or backreferences.
+  The pattern limit is 8192 bytes. Compiled size, repeated search work and output are
+  bounded. Invalid patterns and work limit errors can be caught with vl-catch-all-apply.
+- `vl-list*` uses its last argument as the list tail. `cdaddr`, `cdaadr` and `cdadar`
+  apply the corresponding car and cdr operations from right to left.
+
+### Drawing imports and desktop paste
+
+- `(cadcraft-register-paste-handler pattern 'function)` installs one handler for
+  the current drawing and returns an integer id. A new registration replaces
+  the old one. Use `(cadcraft-remove-paste-handler id)` to remove it.
+  The pattern is a Rust regular expression (4096 bytes maximum). It runs on
+  idle plain text paste events up to 1 MiB before table detection. Only the
+  callback may prompt. It receives the entire string as data.
+- `(cadcraft-begin-edit)` captures drawing and selection at command level.
+  `(cadcraft-commit-edit)` accepts changes. Leaving LISP with an open edit
+  restores the snapshot. Nested edits are unsupported. Prompt before editing.
+- `(cadcraft-block-bounds name)` gives two local XY corners relative to
+  the block base, excluding attribute definitions, or nil.
+- `(cadcraft-text-chunks text limit)` splits at UTF-8 boundaries within a
+  byte limit from 4 through 65535.
+- `(vlax-ldata-put dictionary key value)` stores a finite number or a string
+  up to 120 UTF-8 bytes in a drawing XRECORD. `(vlax-ldata-get dictionary key
+  [default])` reads it. Both names are nonempty strings, case insensitive
+  for ASCII, up to 96 bytes combined. These forms require no ActiveX.

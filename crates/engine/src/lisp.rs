@@ -12,8 +12,11 @@ pub mod builtins;
 mod curve;
 mod drawing;
 pub mod eval;
+mod import;
 pub mod input;
 mod objects;
+mod paste;
+mod reactors;
 pub mod read;
 mod startup;
 mod system;
@@ -57,6 +60,8 @@ pub struct DeletedEntity {
 
 /// One drawing's LISP environment.
 pub struct Env {
+    paste: Option<paste::Handler>,
+    edit: Option<import::Edit>,
     pub globals: HashMap<Sym, Value>,
     /// Printed text not yet ended by a newline.
     pub out: String,
@@ -93,6 +98,8 @@ pub struct Env {
 impl Default for Env {
     fn default() -> Self {
         let mut e = Env {
+            paste: None,
+            edit: None,
             globals: HashMap::new(),
             out: String::new(),
             initget: None,
@@ -134,6 +141,9 @@ impl Env {
 /// The session's LISP: each drawing's environment and the routine running, if any.
 #[derive(Default)]
 pub struct LispState {
+    next_paste: i32,
+    reactors: reactors::Registry,
+    patterns: builtins::PatternCache,
     envs: HashMap<u64, Env>,
     /// The names given to records without a handle of their own (an INSERT's ATTRIBs and SEQEND,
     /// #1660), by drawing. They are the session's, not a snapshot's, so the drawing's undo states
@@ -307,6 +317,7 @@ impl Session {
     /// Drop the environments of drawings no longer open: one holds clones of its drawing's
     /// entity stores ([`Env::order`]), which would otherwise outlive the drawing.
     pub(crate) fn lisp_forget_closed(&mut self) {
+        self.forget_reactors();
         let docs = &self.docs;
         self.lisp.envs.retain(|uid, _| *uid == 0 || docs.iter().any(|d| d.uid == *uid));
         self.lisp.records.retain(|uid, _| *uid == 0 || docs.iter().any(|d| d.uid == *uid));
@@ -685,6 +696,7 @@ impl Session {
         let (deferred, handler) = (run.deferred, run.handler);
         let loaded = run.load.take();
         self.lisp.active = false;
+        self.lisp.patterns.clear();
         let steps = std::mem::take(&mut self.lisp.steps);
         let mut env = self.lisp.envs.remove(&run.uid).unwrap_or_default();
         // A routine stopped from outside (Esc, a step cap, a panic) leaves its calls on the machine's
@@ -700,6 +712,14 @@ impl Session {
             if !builtins::is_null_symbol(v) {
                 self.echo(text);
             }
+        }
+        // Explicitly opened but uncommitted imports must not leave a partial group.
+        if let Some(edit) = env.edit.take()
+            && let Some(st) = self.docs.iter_mut().find(|d| d.uid == run.uid)
+        {
+            st.restore_drawing(edit.doc);
+            st.selection = edit.selection;
+            st.revision += 1;
         }
         let mut messages = Vec::new();
         if let Some((doc, sel)) = steps.base.or(run.before)
@@ -740,6 +760,7 @@ impl Session {
             self.echo(format!("{shown} successfully loaded."));
         }
         self.lisp_last = Some(result);
+        self.dispatch_reactors();
         // The call that started an answer the frames carried on has returned: nothing reads how
         // it ended, and its value answers the prompt here. A failed answer's `*error*` handler
         // returns no answer.

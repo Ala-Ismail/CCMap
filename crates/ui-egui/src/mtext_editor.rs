@@ -385,6 +385,15 @@ fn toolbar(ui: &mut egui::Ui, st: &mut State, base_h: f64) {
                     }
                 }
             });
+            let index = match cur.color {
+                Some(MTextColor::Aci(i)) => u8::try_from(i).ok().filter(|v| *v > 0),
+                _ => None,
+            };
+            if let Some(v) = crate::layers::aci_entry(ui, index) {
+                change(st, |c| c.color = Some(MTextColor::Aci(u16::from(v))));
+                refocus = true;
+                ui.close();
+            }
             let mut rgb = picker_rgb(cur.color, swatch_default);
             if ui.color_edit_button_srgb(&mut rgb).changed() {
                 let v = (u32::from(rgb[0]) << 16) | (u32::from(rgb[1]) << 8) | u32::from(rgb[2]);
@@ -733,6 +742,37 @@ mod tests {
         assert_eq!(picker_rgb(Some(MTextColor::Aci(256)), text), [0x1d, 0x23, 0x2b]);
         assert_eq!(picker_rgb(None, text), [0x1d, 0x23, 0x2b]);
         assert_eq!(picker_rgb(Some(MTextColor::Rgb(0x10_20_30)), text), [0x10, 0x20, 0x30]);
+    }
+
+    #[test]
+    fn indexed_entry_changes_only_the_selected_text() {
+        let state = State {
+            fmt: Formatted::from_contents("AB"),
+            typing: CharFmt::default(),
+            typing_at: 0,
+            top: 70.0,
+            sel: (0, 1),
+            caret: None,
+            focused: true,
+            target: None,
+        };
+        let mut harness = Harness::builder().with_size(vec2(1100.0, 400.0)).build_ui_state(|ui, state| toolbar(ui, state, 2.5), state);
+        harness.run();
+        harness.get_by_role_and_label(Role::Button, "Text color").click();
+        harness.run();
+        harness.get_by_role_and_label(Role::TextInput, "ACI").focus();
+        harness.run();
+        harness.event(egui::Event::Text("256".into()));
+        harness.run();
+        assert!(harness.get_by_role_and_label(Role::Button, "Set").accesskit_node().is_disabled());
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        harness.event(egui::Event::Text("150".into()));
+        harness.run();
+        harness.get_by_role_and_label(Role::Button, "Set").click();
+        harness.run();
+        assert_eq!(harness.state().fmt.fmt_at(0).color, Some(MTextColor::Aci(150)));
+        assert_eq!(harness.state().fmt.fmt_at(1).color, None);
+        assert!(harness.state().fmt.to_contents().contains(r"\C150;"));
     }
 
     /// The colour menu's ByLayer button writes `\C256;`, so the run takes the layer's colour, not the object's.

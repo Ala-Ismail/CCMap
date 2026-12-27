@@ -176,3 +176,5 @@ elected for every dependency whose expression has an `OR`.
 | [fiat-crypto](https://crates.io/crates/fiat-crypto) | `MIT OR Apache-2.0 OR BSD-1-Clause` | MIT |
 | [r-efi](https://crates.io/crates/r-efi) | `MIT OR Apache-2.0 OR LGPL-2.1-or-later` | MIT |
 | [self_cell](https://crates.io/crates/self_cell) | `Apache-2.0 OR GPL-2.0-only` | Apache-2.0 |
+
+The LISP pattern functions use [regex](https://crates.io/crates/regex), MIT OR Apache-2.0, under the MIT option.

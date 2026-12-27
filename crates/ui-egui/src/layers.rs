@@ -59,6 +59,7 @@ pub fn color_button_resolved(ui: &mut egui::Ui, id: egui::Id, current: Color, re
     if resp.hovered() {
         p.rect_filled(rect, 2.0, t.control_hover.gamma_multiply(0.5));
     }
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, resp.enabled(), crate::tf!("Color: {color}", color = crate::i18n::t(label))));
     swatch_rgb(p, Rect::from_min_size(pos2(rect.left() + 3.0, rect.center().y - 6.0), vec2(12.0, 12.0)), resolved);
     p.text(pos2(rect.left() + 20.0, rect.center().y), egui::Align2::LEFT_CENTER, crate::i18n::t(label), crate::theme::body(), t.text);
     let mut out = None;
@@ -71,12 +72,47 @@ pub fn color_button_resolved(ui: &mut egui::Ui, id: egui::Id, current: Color, re
     out
 }
 
+/// Preserve the ACI index instead of converting it to RGB. Forget cancelled
+/// input after the popup closes.
+pub(crate) fn aci_entry(ui: &mut egui::Ui, current: Option<u8>) -> Option<u8> {
+    let id = ui.scope_id().with("aci-entry");
+    let frame = ui.ctx().cumulative_frame_nr();
+    let mut input = ui
+        .data_mut(|d| d.get_temp::<(u64, String)>(id))
+        .filter(|(last, _)| frame.saturating_sub(*last) <= 1)
+        .map_or_else(|| current.map_or_else(String::new, |v| v.to_string()), |(_, s)| s);
+    let result = ui
+        .horizontal(|ui| {
+            let label = ui.label(crate::tl!("ACI"));
+            let field = ui.add(egui::TextEdit::singleline(&mut input).hint_text("1-255").desired_width(48.0)).labelled_by(label.id);
+            let value = input.trim();
+            let index = value.parse::<u8>().ok().filter(|n| *n > 0 && value.bytes().all(|b| b.is_ascii_digit()));
+            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if ui.add_enabled(index.is_some(), egui::Button::new(crate::tl!("Set"))).clicked() || enter {
+                return index;
+            }
+            if let Some(n) = index {
+                let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                swatch_rgb(ui.painter(), r, cadcraft_color::aci_rgb(n));
+            } else if !value.is_empty() {
+                ui.colored_label(Tokens::get().warn, "1-255");
+            }
+            None
+        })
+        .inner;
+    ui.data_mut(|d| d.insert_temp(id, (frame, input)));
+    result
+}
+
 /// The palette body (index colours + true colour).
 pub fn color_palette(ui: &mut egui::Ui, id: egui::Id, current: Color, by: bool) -> Option<Color> {
     let t = Tokens::get();
     let tab_id = id.with("tab");
     let mut tab = ui.data_mut(|d| d.get_temp::<u8>(tab_id)).unwrap_or(if matches!(current, Color::True(_)) { 1 } else { 0 });
     let mut out = None;
+    if let Some(v) = aci_entry(ui, if let Color::Index(i) = current { Some(i) } else { None }) {
+        return Some(Color::Index(v));
+    }
     ui.horizontal(|ui| {
         for (i, l) in ["Index Color", "True Color"].iter().enumerate() {
             if ui.selectable_label(tab == i as u8, crate::i18n::t(l)).clicked() {

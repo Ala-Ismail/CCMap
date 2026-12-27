@@ -1360,6 +1360,7 @@ pub fn shortcuts(app: &mut CadApp, ctx: &egui::Context) {
     enum QueuedShortcut {
         Command { id: String, from_clipboard: bool, recovered_serial: Option<u64> },
         PasteTable(String),
+        LispPaste(i32, String),
         PasteImage(Vec<u8>),
     }
 
@@ -1395,6 +1396,9 @@ pub fn shortcuts(app: &mut CadApp, ctx: &egui::Context) {
                     queue.push(QueuedShortcut::Command { id, from_clipboard: true, recovered_serial });
                 }
             }
+            crate::clipboard::ShortcutAction::LispPaste(id, text) => {
+                queue.push(QueuedShortcut::LispPaste(id, text));
+            }
             crate::clipboard::ShortcutAction::PasteTable(tsv) => {
                 pasted_table = true;
                 queue.push(QueuedShortcut::PasteTable(tsv));
@@ -1416,6 +1420,12 @@ pub fn shortcuts(app: &mut CadApp, ctx: &egui::Context) {
     });
     for item in queue {
         let (id, from_clipboard, recovered_serial) = match item {
+            QueuedShortcut::LispPaste(id, text) => {
+                if let Err(e) = app.session.run_text_paste(id, &text) {
+                    app.session.echo(e.to_string());
+                }
+                continue;
+            }
             QueuedShortcut::PasteTable(tsv) => {
                 app.cmd.buffer.clear();
                 if let Err(e) = app.session.start_paste_table(&tsv, None) {

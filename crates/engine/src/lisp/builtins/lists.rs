@@ -3,6 +3,11 @@ use super::{LispError, Value, eq, equal};
 
 // ---------------- predicates and lists ----------------
 
+pub(super) fn list_star(a: &[Value]) -> R {
+    let Some((last, heads)) = a.split_last() else { return Err(super::args_err(true)) };
+    Ok(heads.iter().rev().fold(last.clone(), |tail, head| Value::cons(head.clone(), tail)))
+}
+
 pub(super) fn atom(a: &[Value]) -> R {
     arity(a, 1, 1)?;
     Ok(Value::bool(!matches!(a[0], Value::Cons(_))))

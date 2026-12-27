@@ -737,3 +737,68 @@ fn a_pending_value_for_several_references_is_reported_when_every_reference_loses
     assert!(told_the_value_was_not_applied(&harness), "the removal is reported: {:?}", harness.state().session.log.last());
     assert!(!fields(&harness).iter().any(|f| f == "EG"), "the pending text is gone: {:?}", fields(&harness));
 }
+
+#[test]
+fn appearance_tabs_edit_the_current_attribute_with_one_undo() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    let (mut app, h) = app_with_reference();
+    app.session.doc_mut().unwrap().ensure_layer("Labels");
+    assert!(attedit::open(&mut app, h, Some(1)));
+    let before = cadcraft_engine::attributes(app.session.doc().unwrap(), h);
+    let mut harness = palette(app);
+    harness.run();
+    harness.get_by_role_and_label(Role::Window, "Attribute Editor").get_by_label("Properties").click();
+    harness.run();
+    harness.get_by_role_and_label(Role::Window, "Attribute Editor").get_by_label("Layer: 0").click();
+    harness.run();
+    harness.get_by_label("Labels").click();
+    harness.run();
+    harness.get_by_role_and_label(Role::Window, "Attribute Editor").get_by_label("Color: ByLayer").click();
+    harness.run();
+    harness.get_by_role_and_label(Role::TextInput, "ACI").focus();
+    harness.run();
+    harness.event(egui::Event::Text("150".into()));
+    harness.run();
+    harness.get_by_role_and_label(Role::Button, "Set").click();
+    harness.run();
+    harness.get_by_role_and_label(Role::Window, "Attribute Editor").get_by_label("Text Options").click();
+    harness.run();
+    harness.get_by_role_and_label(Role::Window, "Attribute Editor").get_by_role_and_label(Role::TextInput, "Height").focus();
+    harness.run();
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    harness.event(egui::Event::Text("3.75".into()));
+    harness.run();
+    harness.get_by_role_and_label(Role::Window, "Attribute Editor").get_by_label("Apply").click();
+    harness.run();
+    let after = cadcraft_engine::attributes(harness.state().session.doc().unwrap(), h);
+    assert_eq!(after[0], before[0]);
+    assert_eq!(after[1].record.props.layer.as_deref(), Some("Labels"));
+    assert_eq!(after[1].record.text.height, 3.75);
+    assert_eq!(after[1].record.props.color, Some(cadcraft_engine::doc::color::Color::Index(150)));
+    harness.state_mut().run("undo", json!({})).unwrap();
+    assert_eq!(cadcraft_engine::attributes(harness.state().session.doc().unwrap(), h), before);
+}
+
+#[test]
+fn individual_attribute_palette_changes_only_the_chosen_row() {
+    use egui_kittest::kittest::Queryable;
+    let (mut app, h) = app_with_reference();
+    app.session.doc_mut().unwrap().ensure_layer("Labels");
+    let mut harness = palette(app);
+    harness.run();
+    harness.get_by_label("NO Properties").click();
+    harness.run();
+    harness.get_by_label("Layer: 0").click();
+    harness.run();
+    harness.get_by_label("Labels").click();
+    harness.run();
+    harness.get_by_label("Layer: Labels");
+    harness.get_by_label("Apply").scroll_to_me();
+    harness.run();
+    harness.get_by_label("Apply").click();
+    harness.run();
+    let after = cadcraft_engine::attributes(harness.state().session.doc().unwrap(), h);
+    assert_eq!(after[0].record.props.layer.as_deref(), Some("Labels"), "{:?}", harness.state().session.log);
+    assert!(after[1].record.props.is_empty());
+}

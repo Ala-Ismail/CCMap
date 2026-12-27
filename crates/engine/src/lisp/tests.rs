@@ -3692,3 +3692,108 @@ fn an_unreadable_load_registers_nothing() {
     assert!(s.lisp_load("unread.lsp", "(setq x", false).is_err());
     assert!(s.lisp_file("unread").is_none(), "a source that did not read stayed registered");
 }
+
+#[test]
+fn regex_captures_optional_groups_and_replacements() {
+    let mut s = session();
+    assert_eq!(ok(&mut s, r#"(cadcraft-regex-findall "^([a-z]+)([0-9]+)?()" "AB1\ncd" "im")"#), r#"(("AB1" "AB" "1" "") ("cd" "cd" nil ""))"#);
+    assert_eq!(ok(&mut s, r#"(cadcraft-regex-replace "([a-z])([0-9])" "$2-$1$$" "a1 b2" "g")"#), r#""1-a$ 2-b$""#);
+    assert_eq!(ok(&mut s, r#"(cadcraft-regex-replace "^|$" "_" "abc" "g")"#), r#""_abc_""#);
+    assert_eq!(ok(&mut s, r#"(cadcraft-regex-match "b" "aaa")"#), "nil");
+    assert_eq!(ok(&mut s, r#"(vl-catch-all-error-p (vl-catch-all-apply 'cadcraft-regex-match '("(" "x")))"#), "T");
+    assert!(eval(&mut s, r#"(cadcraft-regex-match "x" "x" "unknown")"#).is_err());
+}
+
+#[test]
+fn list_star_and_deep_accessors_preserve_dotted_pairs() {
+    let mut s = session();
+    assert_eq!(ok(&mut s, "(vl-list* 1 2 3)"), "(1 2 . 3)");
+    assert_eq!(ok(&mut s, "(vl-list* 1 '(2 3))"), "(1 2 3)");
+    assert_eq!(ok(&mut s, "(list (cdaddr '(1 2 (a . 3))) (cdaadr '(0 ((b . 4)))) (cdadar '((0 (c . 5)))) (cdadar nil))"), "(3 4 5 nil)");
+    assert!(eval(&mut s, "(cdaddr 1)").is_err());
+}
+
+#[test]
+fn command_observers_follow_cancel_end_and_removal() {
+    let mut s = session();
+    ok(
+        &mut s,
+        r#"(progn
+       (defun startcb (r info) (setq seen (cons (list (vlr-data r) (car info)) seen)))
+       (defun stopcb (r info) (setq seen (cons 'cancel seen)))
+       (defun donecb (r info) (setq seen (cons 'done seen)))
+       (setq r (vlr-command-reactor 'start '((:vlr-commandWillStart . startcb)
+            (:vlr-commandEnded . donecb) (:vlr-commandCancelled . stopcb)))))"#,
+    );
+    s.cmdline("L").unwrap();
+    s.cancel();
+    assert_eq!(ok(&mut s, "seen"), r#"(CANCEL (START "LINE"))"#);
+    ok(&mut s, r#"(command "_.circle" '(0 0) 5)"#);
+    assert_eq!(ok(&mut s, "seen"), r#"(DONE (START "CIRCLE") CANCEL (START "LINE"))"#);
+    ok(&mut s, "(vlr-remove r)");
+    s.cmdline("line").unwrap();
+    s.cancel();
+    assert_eq!(ok(&mut s, "(length seen)"), "4");
+}
+
+#[test]
+fn observers_are_local_and_cannot_recursively_start_commands() {
+    let mut s = session();
+    ok(
+        &mut s,
+        r#"(progn
+        (defun observer (r info)
+          (setq blocked (vl-catch-all-error-p (vl-catch-all-apply 'command '("circle")))))
+        (setq ref (vlr-command-reactor 23 '((:vlr-commandEnded . observer)))))"#,
+    );
+    s.cmdline("circle").unwrap();
+    s.cmdline("0,0").unwrap();
+    s.cmdline("5").unwrap();
+    assert_eq!(ok(&mut s, "blocked"), "T");
+    assert!(s.running.is_none());
+    let id = ok(&mut s, "ref");
+    s.new_drawing(true);
+    assert_eq!(ok(&mut s, &format!("(vlr-data {id})")), "nil");
+    assert!(eval(&mut s, "(vlr-command-reactor nil '((:bad . observer)))").is_err());
+}
+
+#[test]
+fn import_scope_discards_incomplete_geometry_and_keeps_prior_work() {
+    let mut s = session();
+    ok(&mut s, r#"(command "circle" '(0 0) 1)"#);
+    assert!(eval(&mut s, r#"(progn (cadcraft-begin-edit) (command "circle" '(3 0) 1) (exit))"#).is_err());
+    assert_eq!(s.doc().unwrap().model.len(), 1);
+    ok(&mut s, r#"(progn (cadcraft-begin-edit) (command "circle" '(3 0) 1) (cadcraft-commit-edit))"#);
+    assert_eq!(s.doc().unwrap().model.len(), 2);
+    s.cmdline("u").unwrap();
+    assert_eq!(s.doc().unwrap().model.len(), 1);
+}
+
+#[test]
+fn script_settings_belong_to_one_drawing_and_replacement_preserves_type() {
+    let mut s = session();
+    ok(&mut s, r#"(vlax-ldata-put "A" "scale" 0.5)"#);
+    assert_eq!(ok(&mut s, r#"(vlax-ldata-get "a" "Scale")"#), "0.5");
+    ok(&mut s, r#"(vlax-ldata-put "A" "scale" "local")"#);
+    assert_eq!(ok(&mut s, r#"(vlax-ldata-get "A" "scale")"#), r#""local""#);
+    s.new_drawing(true);
+    assert_eq!(ok(&mut s, r#"(vlax-ldata-get "A" "scale" 42)"#), "42");
+    assert_eq!(ok(&mut s, r#"(cadcraft-text-chunks "abcédef" 4)"#), r#"("abc" "éde" "f")"#);
+}
+
+#[test]
+fn text_paste_handler_cannot_follow_a_document_switch_or_reload() {
+    let mut s = session();
+    let install = r#"(progn (defun receive (s) (setq got s)) (cadcraft-register-paste-handler "^report" 'receive))"#;
+    ok(&mut s, install);
+    let id = s.matching_paste_handler("report").unwrap();
+    assert!(s.matching_paste_handler("ordinary text").is_none());
+    ok(&mut s, install);
+    s.run_text_paste(id, "report").unwrap();
+    assert!(s.lisp_var("GOT").is_nil());
+    let active = s.paste_handler_id().unwrap();
+    s.new_drawing(true);
+    s.run_text_paste(active, "report").unwrap();
+    assert!(s.lisp_var("GOT").is_nil());
+    assert!(s.paste_handler_id().is_none());
+}

@@ -19,7 +19,7 @@ macro_rules! cxrs {
     };
 }
 cxrs!(car "a", cdr "d", caar "aa", cadr "ad", cdar "da", cddr "dd", caaar "aaa", caadr "aad", cadar "ada", caddr "add",
-      cdaar "daa", cdadr "dad", cddar "dda", cdddr "ddd", cadddr "addd", cddddr "dddd");
+      cdaar "daa", cdadr "dad", cddar "dda", cdddr "ddd", cadddr "addd", cddddr "dddd", cdaddr "dadd", cdaadr "daad", cdadar "dada");
 
 // ---------------- the table ----------------
 
@@ -46,6 +46,8 @@ mod geometry;
 mod lists;
 mod numbers;
 mod output;
+mod patterns;
+pub(super) use patterns::PatternCache;
 mod strings;
 mod wcmatch;
 
@@ -148,6 +150,13 @@ static BUILTINS: &[Builtin] = &[
     pure!("CDDAR", cddar),
     pure!("CDDDR", cdddr),
     pure!("CADDDR", cadddr),
+    pure!("CDADDR", cdaddr),
+    pure!("CDAADR", cdaadr),
+    pure!("CDADAR", cdadar),
+    pure!("VL-LIST*", lists::list_star),
+    ctx!("CADCRAFT-REGEX-MATCH", patterns::first),
+    ctx!("CADCRAFT-REGEX-FINDALL", patterns::findall),
+    ctx!("CADCRAFT-REGEX-REPLACE", patterns::replace),
     pure!("CDDDDR", cddddr),
     pure!("CONS", cons),
     pure!("LIST", list),
@@ -196,6 +205,17 @@ static BUILTINS: &[Builtin] = &[
     pure!("FINDFILE", findfile),
     pure!("VL-CATCH-ALL-ERROR-P", vl_catch_all_error_p),
     pure!("VL-CATCH-ALL-ERROR-MESSAGE", vl_catch_all_error_message),
+    ctx!("VLR-COMMAND-REACTOR", super::reactors::register),
+    ctx!("VLR-REMOVE", super::reactors::remove),
+    ctx!("VLR-DATA", super::reactors::data),
+    ctx!("CADCRAFT-REGISTER-PASTE-HANDLER", super::paste::register),
+    ctx!("CADCRAFT-REMOVE-PASTE-HANDLER", super::paste::remove),
+    ctx!("CADCRAFT-BLOCK-BOUNDS", super::import::bounds),
+    ctx!("CADCRAFT-BEGIN-EDIT", super::import::begin),
+    ctx!("CADCRAFT-COMMIT-EDIT", super::import::commit),
+    pure!("CADCRAFT-TEXT-CHUNKS", super::import::chunks),
+    ctx!("VLAX-LDATA-GET", super::import::get),
+    ctx!("VLAX-LDATA-PUT", super::import::put),
     pure!("VL-LOAD-COM", noop),
     pure!("GC", noop),
     pure!("REDRAW", noop),

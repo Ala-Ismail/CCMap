@@ -78,6 +78,9 @@ fn items(p: &PickSet) -> Vec<Handle> {
 /// ([`crate::Origin::Program`]): the command it starts here, and the one a `'command` token
 /// starts while another command runs, never open a dialog.
 pub fn command(ctx: &mut Ctx<'_>, a: Vec<Value>) -> Result<Flow, LispError> {
+    if ctx.s.lisp.reactors.dispatching {
+        return Err(LispError::new("command unavailable during reactor callback"));
+    }
     if a.is_empty() {
         if ctx.s.running.is_some() {
             ctx.s.cancel();

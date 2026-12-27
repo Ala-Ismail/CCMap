@@ -117,6 +117,7 @@ pub enum ShortcutAction {
         serial: u64,
     },
     PasteTable(String),
+    LispPaste(i32, String),
     /// A picture on the system clipboard (a screenshot), as PNG file contents.
     PasteImage(Vec<u8>),
 }
@@ -196,6 +197,20 @@ pub fn shortcut_actions(app: &mut CadApp, ctx: &egui::Context, fired: Vec<egui::
                 // command-line text rather than a new table.
                 // Text typed or pasted earlier in this frame is still in `kept`, not yet in the buffer.
                 let command_line_owns = own && held.is_none() && (typed_len > 0 || !app.cmd.buffer.is_empty() || app.session.prompting());
+                // Drawing copies and stale replies have already been handled. Give a
+                // registered plain-text format precedence over generic tabular data.
+                if !drawing_payload
+                    && !shift
+                    && !command_line_owns
+                    && !crate::framework::widget_has_keyboard(ctx)
+                    && held.as_ref().is_none_or(|p| p.id == "pasteclip")
+                    && let Some(handler) = app.session.matching_paste_handler(&text)
+                {
+                    if held.as_ref().is_none_or(|p| p.handler == Some(handler) && p.doc == active_doc(app) && p.inputs == app.session.inputs) {
+                        out.push(ShortcutAction::LispPaste(handler, text));
+                    }
+                    continue;
+                }
                 if !drawing_payload
                     && !shift
                     && !command_line_owns
@@ -472,6 +487,7 @@ const ON_DEMAND: bool = cfg!(not(target_arch = "wasm32"));
 
 /// A paste command asked for outside the keyboard, held until the system clipboard has been read.
 struct Pending {
+    handler: Option<i32>,
     id: &'static str,
     /// The command line text it was typed as, when it was.
     line: Option<String>,
@@ -567,7 +583,13 @@ pub fn offered(session: &Session, spec: &CommandSpec) -> bool {
 pub fn defer(app: &mut CadApp, id: &str, line: Option<&str>) -> bool {
     let Some(id) = paste_id(id).filter(|_| ON_DEMAND && !app.paste.running) else { return false };
     app.paste.cancel();
-    app.paste.request = Some(Pending { id, line: line.map(str::to_string), doc: active_doc(app), inputs: app.session.inputs });
+    app.paste.request = Some(Pending {
+        handler: app.session.paste_handler_id(),
+        id,
+        line: line.map(str::to_string),
+        doc: active_doc(app),
+        inputs: app.session.inputs,
+    });
     true
 }
 
@@ -596,7 +618,11 @@ pub fn run_read(app: &mut CadApp, id: &'static str, recovered_serial: Option<u64
     if recovered_serial.is_some_and(|serial| !confirm_recovery(app, serial)) {
         return;
     }
-    run_now_expecting(app, Pending { id, line: None, doc: active_doc(app), inputs: app.session.inputs }, recovered_serial);
+    run_now_expecting(
+        app,
+        Pending { handler: app.session.paste_handler_id(), id, line: None, doc: active_doc(app), inputs: app.session.inputs },
+        recovered_serial,
+    );
 }
 
 /// Once per frame: ask the window for the system clipboard for a newly held paste, and give up on
@@ -692,6 +718,58 @@ mod incomplete_dxf_tests {
         let mut out = ctx.end_pass();
         out.textures_delta.clear();
         actions
+    }
+
+    #[test]
+    fn report_paste_is_opt_in_and_never_executes_payload_as_code() {
+        let (mut app, copy) = local_copy_with_two_lines();
+        let text = String::from("REPORT\tvalue\nrow\t(setq surprise 1)");
+        assert!(matches!(paste(&mut app, copy.clone(), text.clone()).as_slice(), [ShortcutAction::PasteTable(_)]));
+        let install = r#"(progn (defun receive (s) (setq got s)) (cadcraft-register-paste-handler "^REPORT" 'receive))"#;
+        app.session.lisp_eval(install, false, true, vec![]).unwrap().unwrap().unwrap();
+        let actions = paste(&mut app, copy.clone(), text.clone());
+        let [ShortcutAction::LispPaste(id, payload)] = actions.as_slice() else { panic!("expected report") };
+        app.session.run_text_paste(*id, payload).unwrap();
+        app.session.lisp_run_until_input();
+        assert_eq!(cadcraft_engine::lisp::value::to_text(&app.session.lisp_var("GOT"), false), text);
+        assert!(app.session.lisp_var("SURPRISE").is_nil());
+        app.session.lisp_eval(install, false, true, vec![]).unwrap().unwrap().unwrap();
+        app.session.run_text_paste(*id, "REPORT stale").unwrap();
+        assert_eq!(cadcraft_engine::lisp::value::to_text(&app.session.lisp_var("GOT"), false), text);
+        assert!(matches!(paste(&mut app, copy, "a\tb\nc\td".into()).as_slice(), [ShortcutAction::PasteTable(_)]));
+    }
+
+    #[test]
+    fn held_report_paste_from_menu_or_command_line_is_delivered_once() {
+        if !ON_DEMAND {
+            return;
+        }
+        for line in [None, Some("PASTECLIP")] {
+            let (mut app, copy) = local_copy_with_two_lines();
+            let install = r#"(progn (defun receive (s) (setq got s)) (cadcraft-register-paste-handler "^REPORT" 'receive))"#;
+            app.session.lisp_eval(install, false, true, vec![]).unwrap().unwrap().unwrap();
+            for cancel in [false, true] {
+                assert!(defer(&mut app, "pasteclip", line));
+                let ctx = egui::Context::default();
+                ctx.begin_pass(egui::RawInput::default());
+                pump(&mut app, &ctx);
+                ctx.end_pass().textures_delta.clear();
+                app.paste.frame += 1;
+                if cancel {
+                    app.paste.cancel();
+                }
+                let actions = paste(&mut app, copy.clone(), "REPORT\tx\ny\tz".into());
+                if cancel {
+                    assert!(actions.is_empty());
+                } else {
+                    assert!(matches!(actions.as_slice(), [ShortcutAction::LispPaste(_, _)]));
+                }
+                assert!(app.paste.wait.is_none());
+            }
+            let id = app.session.paste_handler_id().unwrap();
+            app.session.lisp_eval(&format!("(cadcraft-remove-paste-handler {id})"), false, true, vec![]).unwrap().unwrap().unwrap();
+            assert!(matches!(paste(&mut app, copy, "REPORT\tx\ny\tz".into()).as_slice(), [ShortcutAction::PasteTable(_)]));
+        }
     }
 
     #[test]

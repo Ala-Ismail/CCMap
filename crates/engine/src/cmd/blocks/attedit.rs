@@ -3,7 +3,7 @@
 //! time or by replacing a string in all of them. Attribute tags match in any case, as in AutoCAD.
 
 use cadcraft_doc::color::Color;
-use cadcraft_doc::{Attrib, AttribProps, Common, Drawing, EntityKind, HAlign, Handle, Text, VAlign};
+use cadcraft_doc::{Attrib, AttribProps, Drawing, EntityKind, HAlign, Handle, Text, VAlign};
 use cadcraft_geom::Vec3;
 use serde_json::{Map, Value, json};
 
@@ -14,6 +14,76 @@ use crate::cmd::text_contents::{attmode_of, drawn};
 use crate::cmd::{CommandSpec, bad, str_param, targets};
 use crate::{Accept, EngineError, Input, Interactive, Prompt, Result, Session, Step};
 
+/// A checked, sparse edit for one attribute. Values omitted by the caller keep
+/// their existing inheritance and precision.
+#[derive(Default)]
+struct Appearance {
+    layer: Option<String>,
+    color: Option<Color>,
+    style: Option<String>,
+    height: Option<f64>,
+    rotation: Option<f64>,
+}
+
+impl Appearance {
+    fn apply(&self, a: &mut Attrib) {
+        if let Some(layer) = &self.layer {
+            a.props.layer = Some(layer.clone());
+        }
+        if let Some(color) = self.color {
+            a.props.color = Some(color);
+        }
+        if let Some(h) = self.height {
+            a.text.height = h;
+            if let Some(m) = &mut a.multiline {
+                m.mtext.height = h;
+            }
+        }
+        if let Some(angle) = self.rotation {
+            turn_text(&mut a.text, angle);
+            if let Some(m) = &mut a.multiline {
+                m.mtext.rotation = angle;
+            }
+        }
+        if let Some(style) = &self.style {
+            a.text.style.clone_from(style);
+            if let Some(m) = &mut a.multiline {
+                m.mtext.style.clone_from(style);
+            }
+        }
+    }
+}
+
+fn appearance_edits(d: &Drawing, hs: &[Handle], p: &Value) -> Result<std::collections::BTreeMap<usize, Appearance>> {
+    let mut edits = std::collections::BTreeMap::new();
+    let Some(input) = p.get("properties") else { return Ok(edits) };
+    let rows = input.as_object().ok_or_else(|| bad("attedit", "properties must be an object keyed by attribute index"))?;
+    let [h] = hs else { return Err(bad("attedit", "properties require one block reference")) };
+    let Some(EntityKind::Insert(ins)) = d.entity(*h).map(|e| &e.kind) else { return Err(bad("attedit", "expected a block reference")) };
+    for (key, fields) in rows {
+        let index = key.parse::<usize>().map_err(|_| bad("attedit", "invalid attribute index"))?;
+        if ins.attribs.get(index).is_none_or(|a| a.constant) || edits.contains_key(&index) {
+            return Err(bad("attedit", format!("attribute {index} is missing, constant or repeated")));
+        }
+        let mut edit = Appearance::default();
+        let fields = fields.as_object().filter(|m| !m.is_empty()).ok_or_else(|| bad("attedit", "expected attribute properties"))?;
+        for (name, value) in fields {
+            let text = value.as_str().unwrap_or_default().trim();
+            let invalid = || bad("attedit", format!("attribute {index}: invalid {name} ({value})"));
+            match name.as_str() {
+                "layer" => edit.layer = Some(d.layer(text).ok_or_else(invalid)?.name.clone()),
+                "color" => edit.color = Some(Color::parse(text).ok_or_else(invalid)?),
+                "style" => edit.style = Some(d.text_style(text).ok_or_else(invalid)?.name.clone()),
+                "height" => edit.height = Some(value.as_f64().filter(|v| v.is_finite() && *v > 0.0).ok_or_else(invalid)?),
+                "rotation" => edit.rotation = Some(value.as_f64().filter(|v| v.is_finite()).ok_or_else(invalid)?.to_radians()),
+                _ => return Err(invalid()),
+            }
+        }
+        edits.insert(index, edit);
+    }
+    Ok(edits)
+}
+
 /// Longest attribute value a string replacement may produce (bytes).
 const MAX_VALUE: usize = 65_536;
 
@@ -21,7 +91,7 @@ pub(super) fn attedit_spec() -> CommandSpec {
     CommandSpec::new("attedit", "Single...", run)
         .menu(&["Modify", "Object", "Attribute", "Single..."])
         .alias(&["ate", "eattedit"])
-        .params("{handle | handles (every block reference gets the values), values?: {TAG: value} (tags in any case; every attribute with the tag), at?: {index: value} (one attribute, by its place in the reference, for repeated tags; with one `handle`, or `handles` that are one reference); constant attributes are left alone; among several `handles` the references on locked layers (`locked`) and, during REFEDIT, outside the working set (`outside`) are left out and multiline attributes, attributes whose value has line breaks and values with line breaks are left alone; no handle: the first selected object} → {changed, locked?, outside?, unknownTags?, constantTags?, multilineTags?}")
+        .params("{handle | handles (every block reference gets the values), values?: {TAG: value} (tags in any case; every attribute with the tag), properties?: {index: {layer?, color? (string), height?, rotation? (degrees), style?}} (one reference), at?: {index: value} (one attribute, by its place in the reference, for repeated tags; with one `handle`, or `handles` that are one reference); constant attributes are left alone; among several `handles` the references on locked layers (`locked`) and, during REFEDIT, outside the working set (`outside`) are left out and multiline attributes, attributes whose value has line breaks and values with line breaks are left alone; no handle: the first selected object} → {changed, locked?, outside?, unknownTags?, constantTags?, multilineTags?}")
         .interactive(|_| Ok(Box::new(AtteditM::default())))
 }
 
@@ -104,6 +174,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     if hs.is_empty() {
         return Err(bad("attedit", "`handle` or `handles` is required"));
     }
+    let edits = appearance_edits(s.doc()?, &hs, p)?;
     let vals = p.get("values").and_then(Value::as_object).cloned().unwrap_or_default();
     // Values by place (`at`): one attribute each, where a tag repeats (a DXF reference may carry
     // two attributes with one tag; `values` changes both). A place means one reference's attribute.
@@ -175,9 +246,16 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         s.doc_mut()?.modify_entity(*h, |e| {
             if let EntityKind::Insert(i) = &mut e.kind {
                 for (j, a) in i.attribs.iter_mut().enumerate().filter(|(j, a)| !a.constant && !kept(*j, a)) {
-                    if let Some(v) = given(j, &a.tag) {
-                        set_value(&mut a.text, v);
+                    let value = given(j, &a.tag);
+                    let appearance = edits.get(&j);
+                    if value.is_some() || appearance.is_some() {
                         n += 1;
+                    }
+                    if let Some(v) = value {
+                        set_value(&mut a.text, v);
+                    }
+                    if let Some(edit) = appearance {
+                        edit.apply(a);
                     }
                 }
             }
@@ -470,14 +548,18 @@ fn modify_attrib(s: &mut Session, (h, k): (Handle, usize), f: impl FnOnce(&mut c
 /// The layer and colour attribute `k` of block reference `h` is drawn with: its own, else its
 /// definition's (layer 0 from the definition is the reference's layer).
 fn current_props(s: &Session, (h, k): (Handle, usize)) -> Option<(String, Color)> {
-    let d = s.doc().ok()?;
+    attribute_properties(s.doc().ok()?, h, k)
+}
+
+/// Effective layer and colour mode, including definition defaults.
+pub fn attribute_properties(d: &Drawing, h: Handle, k: usize) -> Option<(String, Color)> {
     let e = d.entity(h)?;
     let EntityKind::Insert(ins) = &e.kind else { return None };
     let a = ins.attribs.get(k)?;
     let def = d
         .block(&ins.block)
         .and_then(|b| b.entities.iter().find(|be| matches!(&be.kind, EntityKind::AttDef(ad) if ad.tag.eq_ignore_ascii_case(&a.tag))));
-    let c = a.props.over(&def.map(|de| de.common.clone()).unwrap_or_else(Common::default));
+    let c = a.props.over(&def.map(|de| de.common.clone()).unwrap_or_default());
     let layer = if a.props.layer.is_none() && c.layer == "0" { e.common.layer.clone() } else { c.layer };
     Some((layer, c.color))
 }
@@ -914,10 +996,7 @@ impl Interactive for DashAtteditM {
                 };
                 if let Some(it) = self.items.get(self.cur).copied() {
                     modify_attrib(s, it, |a| {
-                        a.text.height = h;
-                        if let Some(m) = &mut a.multiline {
-                            m.mtext.height = h;
-                        }
+                        Appearance { height: Some(h), ..Default::default() }.apply(a);
                     })?;
                 }
                 self.stage = Stage::Option;
@@ -942,10 +1021,7 @@ impl Interactive for DashAtteditM {
                 };
                 if let Some(it) = self.items.get(self.cur).copied() {
                     modify_attrib(s, it, |a| {
-                        turn_text(&mut a.text, ang);
-                        if let Some(m) = &mut a.multiline {
-                            m.mtext.rotation = ang;
-                        }
+                        Appearance { rotation: Some(ang), ..Default::default() }.apply(a);
                     })?;
                 }
                 self.stage = Stage::Option;
@@ -958,10 +1034,7 @@ impl Interactive for DashAtteditM {
                         s.doc()?.text_style(t).map(|st| st.name.clone()).ok_or_else(|| EngineError::Other(format!("Cannot find style \"{t}\".")))?;
                     if let Some(it) = self.items.get(self.cur).copied() {
                         modify_attrib(s, it, |a| {
-                            if let Some(m) = &mut a.multiline {
-                                m.mtext.style.clone_from(&st);
-                            }
-                            a.text.style = st;
+                            Appearance { style: Some(st), ..Default::default() }.apply(a);
                         })?;
                     }
                 }

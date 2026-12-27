@@ -884,6 +884,7 @@ dependencies = [
  "craft-mime",
  "libc",
  "log",
+ "regex",
  "rstar",
  "serde",
  "serde_json",

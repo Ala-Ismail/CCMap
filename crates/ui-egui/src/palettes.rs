@@ -634,7 +634,7 @@ pub(crate) fn layers_section(app: &mut CadApp, ui: &mut egui::Ui) {
 }
 
 /// Properties row: a right-aligned translated label in a 106-point layout box that exposes a Label node to accessibility and names the control added by `add`.
-fn prop_row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
+pub(crate) fn prop_row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
     data_row(ui, crate::i18n::t(label), add);
 }
 
@@ -853,7 +853,7 @@ fn pick_menu(ui: &mut egui::Ui, current: &str, items: impl IntoIterator<Item = S
 }
 
 /// [`pick_menu`] named "label: current" for assistive technology, for a row labelled `label`.
-fn pick_menu_named(ui: &mut egui::Ui, label: &str, current: &str, items: impl IntoIterator<Item = String>) -> Option<String> {
+pub(crate) fn pick_menu_named(ui: &mut egui::Ui, label: &str, current: &str, items: impl IntoIterator<Item = String>) -> Option<String> {
     let (picked, button) = pick_menu_response(ui, current, items);
     button.accessible_name(format!("{}: {current}", crate::i18n::t(label)));
     picked
@@ -1755,6 +1755,15 @@ fn drawing_properties(app: &mut CadApp, ui: &mut egui::Ui) {
                                 att_set = Some(json!({ "handle": e.handle.hex(), "at": { i.to_string(): v } }));
                             }
                         });
+                        if a.editable {
+                            let label = format!("{} {}", a.tag, crate::tl!("Properties"));
+                            egui::CollapsingHeader::new(label).id_salt(field_id(i).with("appearance")).show(ui, |ui| {
+                                if let Some(fields) = crate::attedit::palette_fields(ui, d, e.handle, i, a, &mut att_stale) {
+                                    let params = att_set.get_or_insert_with(|| json!({"handle":e.handle.hex()}));
+                                    params["properties"][i.to_string()] = fields;
+                                }
+                            });
+                        }
                     }
                 }
                 discard_removed_attr_fields(ui, scope.with(("attcount", uid, e.handle)), field_id, atts.len(), &mut att_stale);

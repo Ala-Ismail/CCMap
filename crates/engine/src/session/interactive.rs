@@ -83,6 +83,7 @@ impl Session {
         }
         self.echo(format!("Command: {}", id.to_ascii_uppercase()));
         let guarded = guard::Guarded::wrap(machine);
+        self.notify_command(self.state()?.uid, id, ":VLR-COMMANDWILLSTART");
         let st = self.state()?;
         let (before, selection_before) = (st.doc.clone(), st.selection.clone());
         let started = before.clone();
@@ -360,6 +361,9 @@ impl Session {
                     self.count_person_start(spec.id);
                 }
                 let st = self.state()?;
+                let uid = st.uid;
+                self.notify_command(uid, spec.id, ":VLR-COMMANDWILLSTART");
+                let st = self.state()?;
                 let before = st.doc.clone();
                 let started = before.clone();
                 let selection_before = st.selection.clone();
@@ -381,7 +385,15 @@ impl Session {
                 if counts {
                     self.count_person_start(spec.id);
                 }
-                let r = self.execute(spec.id, &Value::Null).inspect_err(|_| (self.person_starts, self.person_last) = counted)?;
+                let uid = self.try_state().map(|st| st.uid);
+                if let Some(uid) = uid {
+                    self.notify_command(uid, spec.id, ":VLR-COMMANDWILLSTART");
+                }
+                let result = self.execute(spec.id, &Value::Null);
+                if let Some(uid) = uid {
+                    self.notify_command(uid, spec.id, if result.is_ok() { ":VLR-COMMANDENDED" } else { ":VLR-COMMANDFAILED" });
+                }
+                let r = result.inspect_err(|_| (self.person_starts, self.person_last) = counted)?;
                 if let Some(s) = r.as_str() {
                     self.echo(s.to_string());
                 } else if !r.is_null()
@@ -783,6 +795,7 @@ impl Session {
                 if let Some(st) = self.docs.iter_mut().find(|d| d.uid == run.doc_uid) {
                     st.restore_drawing(run.started.clone());
                 }
+                self.notify_command(run.doc_uid, &run.id, ":VLR-COMMANDFAILED");
                 self.echo(format!("Internal error in {id}: {m}"));
                 self.resume_suspended();
                 Err(EngineError::Internal(id, m))
@@ -808,7 +821,10 @@ impl Session {
                 st.selection = selection;
             }
             self.echo(format!("Internal error in {id}: {}", crate::guard::message(&*p)));
+            self.notify_command(doc_uid, &id, ":VLR-COMMANDFAILED");
+            return;
         }
+        self.notify_command(doc_uid, &id, if cancelled { ":VLR-COMMANDCANCELLED" } else { ":VLR-COMMANDENDED" });
     }
 
     fn finish_guarded(&mut self, run: Running, cancelled: bool) {

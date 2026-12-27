@@ -9,6 +9,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+regex = "1"
 cadcraft-geom = { workspace = true }
 chrono = { workspace = true }
 cadcraft-color = { workspace = true }
