@@ -13,7 +13,9 @@ use cadcraft_doc::{Constraint, ConstraintKind as K, DistAxis, Drawing, EntityKin
 use cadcraft_geom::{Line, Vec2};
 use serde_json::{Value, json};
 
+use super::curves::on_locked_layer;
 use super::machines::{SelOutcome, SelectPhase};
+use super::props::LeftOut;
 use super::{CommandSpec, bad, bool_or, f64_or, point_value, str_param, targets};
 
 use crate::{Accept, EngineError, Input, Interactive, Prompt, Result, Session, Step};
@@ -327,12 +329,59 @@ fn build_refs(s: &Session, kind: K, picks: &[(Handle, Hint)]) -> std::result::Re
     Ok(refs)
 }
 
-/// Add a constraint to the active drawing; the drawing changes only on success.
+const LOCKED: &str = "An object is on a locked layer.";
+
+/// Did solving move a constrained object that is on a locked layer?
+fn moved_locked(before: &Drawing, after: &Drawing) -> bool {
+    after.constraints.iter().flat_map(|c| c.refs.iter().map(|r| r.handle)).any(|h| match (before.entity(h), after.entity(h)) {
+        (Some(a), Some(b)) => !Arc::ptr_eq(a, b) && a != b && before.layer(&a.common.layer).is_some_and(|l| l.locked),
+        _ => false,
+    })
+}
+
+/// The constrained objects on locked layers, each to be held whole while solving.
+fn hold_locked(d: &Drawing) -> Vec<GeomRef> {
+    d.constraints
+        .iter()
+        .flat_map(|c| c.refs.iter().map(|r| r.handle))
+        .filter(|&h| d.entity(h).and_then(|e| d.layer(&e.common.layer)).is_some_and(|l| l.locked))
+        .map(|h| GeomRef::new(h, Sub::Whole))
+        .collect()
+}
+
+/// Run `solve` on a copy of `d` with the objects on locked layers held. Refused as locked when it
+/// only works with them free to move.
+fn solve_holding<T>(
+    d: &Drawing,
+    mut opts: cs::SolveOptions,
+    solve: impl Fn(&mut Drawing, &cs::SolveOptions) -> std::result::Result<T, cs::SolveError>,
+) -> Result<(Drawing, T)> {
+    opts.hold = hold_locked(d);
+    let mut held = d.clone();
+    match solve(&mut held, &opts) {
+        Ok(v) if !moved_locked(d, &held) => Ok((held, v)),
+        Ok(_) => Err(EngineError::Other(LOCKED.into())),
+        Err(e) if opts.hold.is_empty() => Err(err(e)),
+        Err(_) => {
+            opts.hold.clear();
+            match solve(&mut d.clone(), &opts) {
+                Ok(_) => Err(EngineError::Other(LOCKED.into())),
+                Err(e) => Err(err(e)),
+            }
+        }
+    }
+}
+
+/// Add a constraint to the active drawing; the drawing changes only on success. Refused when it
+/// names an object on a locked layer, or when it cannot hold without moving one.
 fn add_constraint(s: &mut Session, c: Constraint) -> Result<u32> {
     let keep: Vec<Handle> = c.refs.first().map(|r| r.handle).into_iter().collect();
     let prefer_move: Vec<Handle> = c.refs.iter().skip(1).map(|r| r.handle).filter(|h| !keep.contains(h)).collect();
-    let mut d = s.doc()?.clone();
-    let id = cs::add(&mut d, c, &cs::SolveOptions { keep, prefer_move, ..Default::default() }).map_err(err)?;
+    if c.refs.iter().any(|r| on_locked_layer(s, r.handle)) {
+        return Err(EngineError::Other(LOCKED.into()));
+    }
+    let opts = cs::SolveOptions { keep, prefer_move, ..Default::default() };
+    let (d, id) = solve_holding(s.doc()?, opts, |d, o| cs::add(d, c.clone(), o))?;
     *s.doc_mut()? = d;
     Ok(id)
 }
@@ -441,6 +490,9 @@ impl GcM {
 }
 
 impl Interactive for GcM {
+    fn holds_point(&self) -> bool {
+        !self.picks.is_empty()
+    }
     fn name(&self) -> &'static str {
         "GEOMCONSTRAINT"
     }
@@ -501,6 +553,9 @@ const GEOM_KW: &[&str] = &[
 ];
 
 impl Interactive for GeomM {
+    fn holds_point(&self) -> bool {
+        self.inner.as_ref().is_some_and(|m| m.holds_point())
+    }
     fn name(&self) -> &'static str {
         "GEOMCONSTRAINT"
     }
@@ -667,6 +722,9 @@ impl DcM {
 const DC_KW: &[&str] = &["LInear", "Horizontal", "Vertical", "ALigned", "ANgular", "Radius", "Diameter"];
 
 impl Interactive for DcM {
+    fn holds_point(&self) -> bool {
+        !self.refs.is_empty()
+    }
     fn name(&self) -> &'static str {
         "DIMCONSTRAINT"
     }
@@ -817,6 +875,7 @@ fn run_autoconstrain(s: &mut Session, p: &Value) -> Result<Value> {
     if hs.is_empty() {
         return Err(bad("autoconstrain", "select objects (or pass `handles`)"));
     }
+    let (hs, left_out) = LeftOut::split(s, hs)?;
     let set = &s.doc()?.parametric.settings;
     let mut o = cs::InferOptions { distance_tolerance: set.distance_tolerance, angle_tolerance: set.angle_tolerance, types: set.auto_types.clone() };
     o.distance_tolerance = f64_or(p, "tolerance", o.distance_tolerance);
@@ -825,11 +884,18 @@ fn run_autoconstrain(s: &mut Session, p: &Value) -> Result<Value> {
         o.types = t.iter().filter_map(Value::as_str).map(|n| kind_from_name(n).map_or_else(|| n.to_string(), |k| k.name().to_string())).collect();
     }
     let mut d = s.doc()?.clone();
-    let ids = cs::autoconstrain(&mut d, &hs, &o);
+    // As `cs::autoconstrain`, holding locked objects: a candidate that needs one to move is skipped.
+    let solve = cs::SolveOptions { hold: hold_locked(&d), ..Default::default() };
+    let ids: Vec<u32> = cs::infer(&d, &hs, &o).into_iter().filter_map(|c| cs::add(&mut d, c, &solve).ok()).collect();
     if !ids.is_empty() {
+        if moved_locked(s.doc()?, &d) {
+            return Err(EngineError::Other(LOCKED.into()));
+        }
         *s.doc_mut()? = d;
     }
-    Ok(json!({ "added": ids.len(), "ids": ids, "message": format!("{} constraint(s) applied to {} object(s)", ids.len(), hs.len()) }))
+    let mut r = json!({ "added": ids.len(), "ids": ids, "message": format!("{} constraint(s) applied to {} object(s)", ids.len(), hs.len()) });
+    left_out.add_to(&mut r, ids.len());
+    Ok(r)
 }
 
 fn run_delconstraint(s: &mut Session, p: &Value) -> Result<Value> {
@@ -880,16 +946,17 @@ fn run_parameters(s: &mut Session, p: &Value) -> Result<Value> {
         *s.doc_mut()? = d;
     } else if let (Some(old), Some(to)) = (str_param(p, "name"), str_param(p, "rename")) {
         let mut d = s.doc()?.clone();
-        cs::rename_parameter(&mut d, old.trim(), to.trim()).map_err(err)?;
-        *s.doc_mut()? = d;
+        let (old, to) = (old.trim(), to.trim());
+        cs::rename_parameter(&mut d, old, to).map_err(err)?;
+        let was = std::mem::replace(s.doc_mut()?, d);
+        super::groups::tell(s, |m| m.parameter_named(&was, old, to));
     } else if let Some(name) = str_param(p, "name") {
         let expr = match (str_param(p, "expr"), p.get("value").and_then(Value::as_f64)) {
             (Some(e), _) => e.to_string(),
             (None, Some(v)) if v.is_finite() => cs::format_value(v),
             _ => return Err(bad("parameters", "`expr` or `value` is required")),
         };
-        let mut d = s.doc()?.clone();
-        cs::set_parameter(&mut d, name.trim(), &expr, &cs::SolveOptions::default()).map_err(err)?;
+        let (mut d, _) = solve_holding(s.doc()?, cs::SolveOptions::default(), |d, o| cs::set_parameter(d, name.trim(), &expr, o))?;
         if let Some(desc) = str_param(p, "description")
             && let Some(q) = d.parametric.parameters.iter_mut().find(|q| q.name == name.trim())
         {
@@ -1099,11 +1166,12 @@ fn infer_after(s: &mut Session, before: &Drawing) {
     let mut others: Vec<Handle> = Vec::new();
     let mut parallel: Option<(f64, Handle)> = None;
     let near = pts.first().copied().unwrap_or_default();
+    let mut cache = cadcraft_doc::BlockBoundsCache::default();
     for e in store.iter().take(MAX_INFER_SCAN) {
         if placed.contains(&e.handle) || !cs::supported(&e.kind) || !d.is_visible(e) {
             continue;
         }
-        let b = cadcraft_doc::entity_bounds(d, e, 0).expand(tol);
+        let b = cadcraft_doc::entity_bounds_cached(d, e, 0, &mut cache).expand(tol);
         if pts.iter().any(|p| b.contains(*p)) {
             if others.len() < 150 {
                 others.push(e.handle);
@@ -1133,6 +1201,24 @@ fn infer_after(s: &mut Session, before: &Drawing) {
     }
 }
 
+/// Remove the constraints whose objects are gone.
+pub(crate) fn purge(s: &mut Session) -> Result<()> {
+    if s.doc()?.constraints.is_empty() {
+        return Ok(());
+    }
+    let mut d = s.doc()?.clone();
+    let purged = cs::purge_invalid(&mut d).len();
+    if purged > 0 {
+        s.state_mut()?.doc = Arc::new(d);
+        s.echo(removed_message(purged));
+    }
+    Ok(())
+}
+
+fn removed_message(n: usize) -> String {
+    format!("{n} constraint(s) removed with their objects.")
+}
+
 /// Called after every command (programmatic or interactive). With CONSTRAINTINFER on, first
 /// infer constraints for what the command placed ([`infer_after`]). When the command changed the
 /// drawing and its constraints no longer hold, re-solve them, keeping the geometry the command
@@ -1160,7 +1246,7 @@ pub fn after_command(s: &mut Session, before: Option<&Arc<Drawing>>, ok: bool) {
     }
     let mut msg = Vec::new();
     if !purged.is_empty() {
-        msg.push(format!("{} constraint(s) removed with their objects.", purged.len()));
+        msg.push(removed_message(purged.len()));
     }
     if !satisfied {
         let mut keep: Vec<Handle> = Vec::new();

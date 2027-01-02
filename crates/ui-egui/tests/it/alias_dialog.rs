@@ -17,7 +17,7 @@ use serde_json::json;
 pub static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 fn harness(app: CadApp, render: bool) -> Harness<'static, CadApp> {
-    let builder = Harness::builder().with_size(egui::vec2(900.0, 700.0));
+    let builder = Harness::builder().with_context_setup(cadcraft_ui_egui::framework::install_headless).with_size(egui::vec2(900.0, 700.0));
     let builder = if render { builder.wgpu() } else { builder };
     let mut h = builder.build_ui_state(
         |ui, app: &mut CadApp| {
@@ -250,4 +250,110 @@ fn the_filter_finds_commands_without_an_alias() {
     fill(&mut h, "zzqd", "QDIM");
     assert!(user(&h).contains(&("zzqd".into(), "qdim".into())));
     assert!(h.query_by_role_and_label(Role::Button, "QDIM").is_none(), "its alias has the row now");
+}
+
+/// A built-in alias can get another name and be turned off and on again (#4848).
+#[test]
+fn a_built_in_alias_can_be_renamed_and_turned_off() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = harness(opened(), false);
+    let select = |h: &mut Harness<'_, CadApp>, alias: &str| {
+        h.state_mut().alias_dlg.as_mut().unwrap().selected = Some(alias.into());
+        h.run_steps(2);
+    };
+    let click = |h: &mut Harness<'_, CadApp>, label: &str| {
+        h.get_by_label(label).click();
+        h.run_steps(2);
+    };
+    // C becomes ZZCI: CIRCLE answers to the new name only.
+    select(&mut h, "c");
+    click(&mut h, "Edit…");
+    fill(&mut h, "zzci", "CIRCLE");
+    assert_eq!(resolve_alias("c"), "circle", "nothing is applied yet");
+    // A script turns L off and gives ZZCO to COPY meanwhile: the dialog does not undo it later.
+    h.state_mut().run("aliasedit", json!({ "set": { "zzco": "copy" }, "builtin": { "l": false } })).unwrap();
+    click(&mut h, "Apply");
+    assert_eq!((resolve_alias("c").as_str(), resolve_alias("zzci").as_str()), ("c", "circle"));
+    // H opens the Hatch dialog when typed, until it is turned off.
+    select(&mut h, "h");
+    click(&mut h, "Turn off");
+    click(&mut h, "OK");
+    assert_eq!((resolve_alias("l").as_str(), resolve_alias("zzco").as_str()), ("l", "copy"), "the script's changes stay");
+    // Enter on a typed H does not take HATCH from the suggestions either.
+    h.state_mut().cmd.buffer = "h".into();
+    cadcraft_ui_egui::cmdline::submit(h.state_mut());
+    h.state_mut().start("h");
+    assert_eq!(h.state().ui.dialog, None, "H starts nothing");
+    h.state_mut().cmdline("hatch");
+    let hatch = h.state_mut().ui.dialog.take();
+    assert!(hatch.is_some(), "HATCH still opens its dialog");
+    // So does H as the user's own alias, started from a script or a button.
+    h.state_mut().run("aliasedit", json!({ "set": { "h": "hatch" } })).unwrap();
+    h.state_mut().start("h");
+    assert_eq!(h.state().ui.dialog, hatch);
+    h.state_mut().run("aliasedit", json!({ "remove": ["h"] })).unwrap();
+    // Turned on again, both are as they were.
+    h.state_mut().ui.dialog = None;
+    h.state_mut().cmdline("aliasedit");
+    for alias in ["c", "h"] {
+        select(&mut h, alias);
+        click(&mut h, "Turn on");
+    }
+    click(&mut h, "OK");
+    assert_eq!((resolve_alias("c").as_str(), resolve_alias("h").as_str()), ("circle", "hatch"));
+    h.state_mut().run("aliasedit", json!({ "clear": true })).unwrap();
+}
+
+#[test]
+fn a_command_without_an_alias_can_be_picked_with_enter() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = harness(opened(), false);
+    h.state_mut().alias_dlg.as_mut().unwrap().filter = "_qdim".into();
+    h.run_steps(3);
+    let command = h.get_by_role_and_label(Role::Button, "QDIM");
+    assert_eq!(command.accesskit_node().description().as_deref(), Some("no alias"));
+    command.focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    h.get_by_label("Add…").click();
+    h.run_steps(3);
+    assert_eq!(h.state().alias_dlg.as_ref().unwrap().form.as_ref().unwrap().command, "QDIM");
+}
+
+#[test]
+fn filtering_reclaims_space_and_the_keyboard_can_open_the_form() {
+    use egui::accesskit::Role;
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = harness(opened(), false);
+    let bounds = |h: &Harness<'_, CadApp>| h.get_by_role_and_label(Role::Dialog, "Command Aliases").rect();
+    let full = bounds(&h);
+    h.get_by_role_and_label(Role::TextInput, "Filter").focus();
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::TextInput, "Filter").type_text("circle");
+    h.run_steps(4);
+    let filtered = bounds(&h);
+    assert!(filtered.height() < full.height(), "a filtered list leaves no empty rows");
+    let add = h.get_by_label("Add…");
+    add.focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(4);
+    let expanded = bounds(&h);
+    assert!(expanded.height() > filtered.height());
+    for action in ["Save alias", "Discard", "Apply"] {
+        let rect = h.get_by_label(action).rect();
+        assert!(rect.is_positive() && expanded.contains_rect(rect), "{action} must stay inside the window");
+    }
+}
+
+#[test]
+fn alias_column_leaves_room_for_the_full_command_name() {
+    use egui::accesskit::Role;
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let h = harness(opened(), false);
+    let alias = h.get_by_role_and_label(Role::Button, "-BLOCKREPLACE").rect();
+    let command = h.get_by_role_and_label(Role::Label, "BLOCKREPLACE").rect();
+    assert!(alias.width() > command.width(), "the alias must fit the command plus its leading dash, got {alias:?} beside {command:?}");
+    assert!(alias.right() < command.left());
 }

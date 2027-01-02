@@ -4,11 +4,18 @@
 //! be opened (as an unsaved copy) or discarded. On the web there is no autosave yet.
 
 use cadcraft_engine::autosave::{self, Recoverable};
-use egui::{RichText, vec2};
+use craft::behavior::ColumnWidth;
+use craft::ui::buttons::Button;
+use craft::ui::contract::{Bind, Props, Show, ShowContainer};
+use craft::ui::dialog::{Dialog, RecoveryAnswer};
+use craft::ui::display::{Shade, Text};
+use craft::ui::layout_components::Grid;
+use craft::ui::sections::{DialogRole, FooterButton, Section};
+use craft::ui::style::TypeRole;
+use craft::ui::text::SelectableText;
 use serde_json::{Value, json};
 
 use crate::CadApp;
-use crate::theme::Tokens;
 
 /// The host storage key for [`prefs_json`].
 pub const PREFS_KEY: &str = "cadcraft.autosave";
@@ -67,35 +74,119 @@ impl CadApp {
             autosave::set_savefilepath(&default_dir.to_string_lossy());
         }
         let saver = autosave::Autosaver::new(autosave::instance_id());
+        // The session skips its own drawing lock in the open/save warning (#4583).
+        self.session.lock_instance = Some(saver.instance.clone());
         let dir = std::path::PathBuf::from(autosave::savefilepath());
         autosave::prune_locks(&dir);
         self.recovery.items = autosave::recoverable(&dir, &saver.instance);
         self.autosave = Some(saver);
     }
 
-    /// Open recovery item `i` as an unsaved copy. Its autosave file stays until that drawing is
-    /// saved or closed, so a second crash doesn't lose it.
+    /// Open recovery item `i` as an unsaved copy. Its autosave file becomes this window's and stays
+    /// until that drawing is saved or closed, so a second crash doesn't lose it.
     pub fn recover_item(&mut self, i: usize) -> Result<(), String> {
         let item = self.recovery.items.get(i).cloned().ok_or("no such recovery file")?;
-        let r = self.run("recover", json!({ "path": item.path, "copy": true, "title": item.drawing }))?;
-        self.recovery.items.remove(i);
-        if let (Some(saver), Some(uid)) = (&mut self.autosave, r.get("uid").and_then(Value::as_u64)) {
-            saver.adopt(&self.session, uid, &item.path);
+        let r = self.recover_file(&item.path, &item.drawing);
+        // One that couldn't be opened stays listed, unless another window has taken it.
+        #[cfg(not(target_arch = "wasm32"))]
+        let listed = r.is_err() && self.recovery.items.get(i).is_some_and(|item| autosave::left_behind(&item.path));
+        #[cfg(target_arch = "wasm32")]
+        let listed = r.is_err();
+        if !listed {
+            self.recovery.items.remove(i);
         }
+        r?;
         self.ui.start_tab = false;
-        // Fitted on the first frame, unless it opened on a view of its own or RECOVER already
-        // found it too large for a view.
-        let flag = |k: &str| r.get(k).and_then(Value::as_bool).unwrap_or(false);
-        self.canvas.zoom_pending = !flag("saved_view") && !flag("view_refused");
         Ok(())
     }
 
-    /// Delete recovery item `i`'s file.
+    /// Open the autosave file at `path` as an unsaved copy titled `title`. The file is claimed
+    /// before it is read, so another window can't delete it meanwhile.
+    fn recover_file(&mut self, path: &str, title: &str) -> Result<Value, String> {
+        // Taking the file over and autosaving write to the autosave folder, so an agent held to its
+        // folders is refused here as it is by the command.
+        if let Some(why) = cadcraft_engine::file_access::commands::refusal("drawingrecovery") {
+            return Err(why);
+        }
+        let open = |path: &str| json!({ "path": path, "copy": true, "title": title });
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(claim) = self.autosave.as_mut().map(|saver| saver.claim(path)) {
+            let claimed = match claim {
+                Ok(claimed) => Some(claimed),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(taken()),
+                Err(e) => {
+                    log::warn!("autosave: can't take over {path}: {e}");
+                    None
+                }
+            };
+            let mut r = self.run("recover", open(claimed.as_deref().unwrap_or(path)));
+            let uid = r.as_ref().ok().and_then(|r| r.get("uid")).and_then(Value::as_u64);
+            match (claimed, uid, &mut self.autosave) {
+                (Some(claimed), Some(uid), Some(saver)) => saver.adopt(&self.session, uid, &claimed),
+                // Not opened: back to its first owner, so it is offered again.
+                (Some(claimed), None, _) => match autosave::give_back(&claimed, path) {
+                    Ok(now) => self.recovery.items.iter_mut().filter(|item| item.path == path).for_each(|item| item.path.clone_from(&now)),
+                    Err(e) => log::warn!("autosave: can't give {claimed} its old name back: {e}"),
+                },
+                // The file stays another app's, so the drawing gets one of its own now, if it can.
+                (None, Some(uid), Some(saver)) => {
+                    if !saver.protect(&self.session, uid) {
+                        let warning = unprotected();
+                        self.session.echo(warning.clone());
+                        self.set_status(warning.clone());
+                        if let Ok(Value::Object(r)) = &mut r {
+                            match r.get_mut("warnings").and_then(Value::as_array_mut) {
+                                Some(list) => list.push(json!(warning)),
+                                None => _ = r.insert("warnings".into(), json!([warning])),
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return r;
+        }
+        self.run("recover", open(path))
+    }
+
+    /// DRAWINGRECOVERY's `open` in a window with autosave: the drawing takes its file over, as one
+    /// opened from the Drawing Recovery list does. `None` leaves the command to the engine.
+    pub(crate) fn recover_by_command(&mut self, id: &str, params: &Value) -> Option<Result<Value, String>> {
+        let text = |k: &str| params.get(k).and_then(Value::as_str);
+        if !id.eq_ignore_ascii_case("drawingrecovery") || !text("action")?.eq_ignore_ascii_case("open") || self.autosave.is_none() {
+            return None;
+        }
+        let path = text("path")?;
+        // Only a listed file is opened; the engine says why for any other.
+        let list = self.session.execute("drawingrecovery", &json!({})).ok()?;
+        let file = list.get("files")?.as_array()?.iter().find(|f| f.get("path").and_then(Value::as_str) == Some(path))?;
+        let title = file.get("drawing")?.as_str()?;
+        let r = self.recover_file(path, title);
+        if r.is_ok() {
+            self.recovery.items.retain(|item| item.path != path);
+        }
+        Some(r)
+    }
+
+    /// The same for a typed `DRAWINGRECOVERY {"action":"open",...}`, with the result or the error
+    /// echoed as the engine does. The inner value is the error.
+    pub(crate) fn recover_by_typed(&mut self, name: &str, json: &str) -> Option<Option<String>> {
+        let id = cadcraft_engine::cmd::resolve_alias(&name.to_ascii_lowercase());
+        let r = self.recover_by_command(&id, &serde_json::from_str(json).ok()?)?;
+        self.session.echo(r.as_ref().map_or_else(Clone::clone, Value::to_string));
+        Some(r.err())
+    }
+
+    /// Delete recovery item `i`'s file, unless a running window uses it by now.
     pub fn discard_item(&mut self, i: usize) {
         if i < self.recovery.items.len() {
             let _item = self.recovery.items.remove(i);
             #[cfg(not(target_arch = "wasm32"))]
-            autosave::discard(&_item.path);
+            if autosave::left_behind(&_item.path) {
+                autosave::discard(&_item.path);
+            } else {
+                self.set_status(taken());
+            }
         }
     }
 
@@ -171,6 +262,18 @@ impl CadApp {
     }
 }
 
+/// Why a listed file can't be opened or discarded any more.
+#[cfg(not(target_arch = "wasm32"))]
+fn taken() -> String {
+    crate::tl!("Another CADCraft window has already opened or discarded this drawing.").to_string()
+}
+
+/// What a recovered drawing without a recovery copy of its own is opened with.
+#[cfg(not(target_arch = "wasm32"))]
+fn unprotected() -> String {
+    crate::tl!("This recovered drawing has no new recovery copy: changes would be lost if CADCraft stopped. Save it now with Save As.").to_string()
+}
+
 /// `secs` since 1970 as `YYYY-MM-DD HH:MM` (UTC). Past chrono's year 262143 range the proleptic
 /// Gregorian date is kept via the 400-year cycle rather than falling back to the epoch.
 pub(crate) fn utc(secs: u64) -> String {
@@ -202,132 +305,94 @@ fn civil_from_days(days: u64) -> (i64, u32, u32) {
 }
 
 /// The Drawing Recovery window, while autosave files from a crash are waiting.
-pub fn show(app: &mut CadApp, ctx: &egui::Context) {
+pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
     if app.recovery.items.is_empty() {
         return;
     }
-    let t = Tokens::get();
-    let mut open = None;
-    let mut discard = None;
-    let mut later = false;
-    crate::modal::instant(ctx, egui::Id::unique("cc_drawing_recovery")).show(ctx, |ui| {
-        ui.set_width(460.0);
-        ui.label(RichText::new("Drawing Recovery").strong());
-        ui.add_space(4.0);
-        ui.label("CADCraft did not close normally. These drawings were autosaved:");
-        ui.add_space(6.0);
-        egui::Grid::new("cc_recovery_list").num_columns(4).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
-            for (i, item) in app.recovery.items.iter().enumerate() {
-                ui.label(&item.drawing);
-                ui.label(RichText::new(format!("{} UTC · {} KB", utc(item.modified), item.bytes.div_ceil(1024))).color(t.text_dim));
-                if ui.button("Open").clicked() {
-                    open = Some(i);
+    let mut selected = None;
+    let later = FooterButton::new(crate::tl!("Later"), DialogRole::Cancel).tooltip(crate::tl!("Keep the files and ask again next time"));
+    let shown =
+        Dialog::prompt(crate::tl!("Drawing Recovery")).id_salt("cc_drawing_recovery").opened(Bind::given(true)).buttons([later]).show(ui, |ui, _| {
+            Text::new(crate::tl!("CADCraft did not close normally. These drawings were autosaved:")).show(ui);
+            Grid::new(&[ColumnWidth::Content; 4]).show(ui, |ui, _| {
+                for (i, item) in app.recovery.items.iter().enumerate() {
+                    Text::new(item.drawing.clone()).show(ui);
+                    Text::new(crate::tf!("{date} UTC · {size} KB", date = utc(item.modified), size = item.bytes.div_ceil(1024)))
+                        .shade(Shade::Muted)
+                        .show(ui);
+                    for (label, action) in [(crate::tl!("Open"), RecoveryAnswer::Recover), (crate::tl!("Discard"), RecoveryAnswer::Discard)] {
+                        if Button::new(label).id_salt((label, item.path.as_str())).description(item.drawing.clone()).show(ui).clicked() {
+                            selected = Some((i, action));
+                        }
+                    }
                 }
-                if ui.button("Discard").clicked() {
-                    discard = Some(i);
-                }
-                ui.end_row();
-            }
+            });
+            Text::new(crate::tl!("Opened drawings have no file name: save them to keep them.")).shade(Shade::Muted).show(ui);
         });
-        ui.add_space(6.0);
-        ui.label(RichText::new("Opened drawings have no file name: save them to keep them.").color(t.text_dim));
-        ui.add_space(8.0);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("Later").on_hover_text("Keep the files and ask again next time").clicked() {
-                later = true;
+    match selected {
+        Some((i, RecoveryAnswer::Recover)) => {
+            if let Err(e) = app.recover_item(i) {
+                app.set_status(e);
             }
-        });
-        if crate::framework::escape_pressed(ui.ctx()) {
-            later = true;
         }
-    });
-    if let Some(i) = open
-        && let Err(e) = app.recover_item(i)
-    {
-        app.set_status(e);
+        Some((i, RecoveryAnswer::Discard)) => app.discard_item(i),
+        _ if shown.output.closed.is_some() => app.recovery.items.clear(),
+        _ => return,
     }
-    if let Some(i) = discard {
-        app.discard_item(i);
-    }
-    if later {
-        app.recovery.items.clear();
-    }
-    if open.is_some() || discard.is_some() || later {
-        ctx.request_repaint();
-    }
+    ui.ctx().request_repaint();
 }
 
-/// The notice after a GPU error or device loss: what happened, what was autosaved, and what to
-/// do. Not modal, so drawings can still be saved while the device works.
+/// The notice after a GPU error or device loss. The drawing stays usable while the device works.
 pub fn gpu_notice(app: &mut CadApp, ctx: &egui::Context) {
     let Some(n) = &app.gpu_notice else { return };
-    let t = Tokens::get();
-    let mut dismiss = false;
-    egui::Window::new("Graphics error")
-        .id(egui::Id::unique("cc_gpu_notice"))
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_TOP, vec2(0.0, 48.0))
-        .show(ctx, |ui| {
-            ui.set_width(440.0);
-            if n.fault.lost {
-                ui.label("The graphics device stopped working (a driver reset or a GPU that stopped responding). CADCraft can't draw again until it restarts.");
-            } else {
-                let times = if n.fault.errors == 1 { String::new() } else { format!(" ({} times)", n.fault.errors) };
-                ui.label(format!("The graphics driver reported an error{times}. CADCraft kept running, but the drawing may not display correctly."));
-            }
-            ui.add_space(4.0);
-            match n.autosaved {
-                0 => ui.label("Nothing needed autosaving."),
-                1 => ui.label("A recovery copy of the open drawing with unsaved changes was autosaved."),
-                k => ui.label(format!("Recovery copies of {k} drawings with unsaved changes were autosaved.")),
-            };
-            ui.label(RichText::new("Save your work and restart CADCraft. Recovery copies are offered at the next start if needed.").strong());
-            ui.add_space(4.0);
-            ui.collapsing("Details", |ui| {
-                ui.label(RichText::new(&n.fault.message).color(t.text_dim).monospace());
-            });
-            // A row just as tall as the button (a plain right-to-left layout takes the rest).
-            ui.allocate_ui_with_layout(vec2(ui.available_width(), 0.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Dismiss").clicked() {
-                    dismiss = true;
-                }
-            });
-        });
+    let dismiss = crate::modal::notice(ctx, app.canvas.rect, "cc_gpu_notice", crate::tl!("Graphics error"), |ui| {
+        let message = if n.fault.lost {
+            crate::tl!(
+                "The graphics device stopped working (a driver reset or a GPU that stopped responding). CADCraft can't draw again until it restarts."
+            )
+            .to_string()
+        } else if n.fault.errors == 1 {
+            crate::tl!("The graphics driver reported an error. CADCraft kept running, but the drawing may not display correctly.").to_string()
+        } else {
+            crate::tf!(
+                "The graphics driver reported an error ({count} times). CADCraft kept running, but the drawing may not display correctly.",
+                count = n.fault.errors
+            )
+        };
+        Text::new(message).show(ui);
+        let saved = match n.autosaved {
+            0 => crate::tl!("Nothing needed autosaving.").to_string(),
+            1 => crate::tl!("A recovery copy of the open drawing with unsaved changes was autosaved.").to_string(),
+            k => crate::tf!("Recovery copies of {count} drawings with unsaved changes were autosaved.", count = k),
+        };
+        Text::new(saved).show(ui);
+        Text::new(crate::tl!("Save your work and restart CADCraft. Recovery copies are offered at the next start if needed."))
+            .role(TypeRole::BodyStrong)
+            .show(ui);
+        details(ui, &n.fault.message);
+    });
     if dismiss {
         app.gpu_notice = None;
     }
 }
 
-/// The notice that autosave isn't working, so unsaved changes have no recovery copy. It doesn't
-/// block the drawing: the user needs to be able to save.
+/// The notice that autosave isn't working, so unsaved changes have no recovery copy.
 pub fn failure_notice(app: &mut CadApp, ctx: &egui::Context) {
-    let Some(n) = app.autosave_notice.as_ref().filter(|n| !n.dismissed) else { return };
-    let t = Tokens::get();
-    let mut dismiss = false;
-    egui::Window::new("Autosave failed")
-        .id(egui::Id::unique("cc_autosave_notice"))
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_TOP, vec2(0.0, 48.0))
-        .show(ctx, |ui| {
-            ui.set_width(440.0);
-            ui.label("CADCraft could not write a recovery copy, so recent changes would be lost if the app stopped now.");
-            ui.label(RichText::new("Save your work. Autosave tries again after the SAVETIME interval; its folder is in Options.").strong());
-            ui.add_space(4.0);
-            ui.collapsing("Details", |ui| {
-                ui.label(RichText::new(&n.message).color(t.text_dim).monospace());
-            });
-            // A row just as tall as the button (a plain right-to-left layout takes the rest).
-            ui.allocate_ui_with_layout(vec2(ui.available_width(), 0.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Dismiss").clicked() {
-                    dismiss = true;
-                }
-            });
-        });
-    if dismiss && let Some(n) = &mut app.autosave_notice {
-        n.dismissed = true;
-    }
+    let Some(n) = app.autosave_notice.as_mut().filter(|n| !n.dismissed) else { return };
+    n.dismissed = crate::modal::notice(ctx, app.canvas.rect, "cc_autosave_notice", crate::tl!("Autosave failed"), |ui| {
+        Text::new(crate::tl!("CADCraft could not write a recovery copy, so recent changes would be lost if the app stopped now.")).show(ui);
+        Text::new(crate::tl!("Save your work. Autosave tries again after the SAVETIME interval; its folder is in Options."))
+            .role(TypeRole::BodyStrong)
+            .show(ui);
+        details(ui, &n.message);
+    });
+}
+
+fn details(ui: &mut egui::Ui, message: &str) {
+    ui.add_space(4.0);
+    Section::new(crate::tl!("Details")).quiet_header().initially_open(false).show(ui, |ui, _| {
+        SelectableText::new(crate::tl!("Details"), message).multiline().mono().shade(Shade::Muted).show(ui);
+    });
 }
 
 #[cfg(test)]

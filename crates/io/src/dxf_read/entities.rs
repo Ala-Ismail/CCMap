@@ -1,13 +1,14 @@
-use super::common::{T, common, ocs, off_axis, plan_frame, plan_of_tilted, run_points, tilted};
+use super::common::{T, common, entity_groups, first_outside_app, ocs, off_axis, outside_app, plan_frame, plan_of_tilted, run_points, tilted};
 use super::hatch::{CurvePoints, hatch};
 use super::mtext_dxf;
-use super::text::{attdef, attrib_modes, attrib_props, flatten_tilted, mtext_from, multiline_attrib, split_embedded, text_from};
+use super::text::{attdef, attrib_modes, attrib_props, attrib_text_groups, flatten_tilted, mtext_from, multiline_attrib, split_embedded, text_from};
 use super::{
     Arc, Attrib, AttribModes, Circle, Common, DimKind, Dimension, Ellipse, EntityKind, Face3d, Handle, HashMap, Helix, HelixConstrain, Insert,
     Leader, Line, LwPolyline, MAX_FRAME_CHARS, Point, PolyVertex, Polyline3d, RawTag, RayLine, Rx, Solid, Spline, Table, TableCell, Tag, Tolerance,
     Unknown, Vec2, Vec3, Viewport, ViewportUcs, Wipeout, record_slices,
 };
 use cadcraft_doc::PolyfaceMesh;
+use cadcraft_geom::{Mat3, Mat4};
 
 /// VIEWPORT groups that are not kept raw in [`Viewport::extra`]: those read into the model, and
 /// the view twist, direction and target (51, 16, 17), which say where the view centre is measured
@@ -254,24 +255,32 @@ fn spline(t: &T, from_dwg: bool) -> Spline {
     let flags = t.i(70).unwrap_or(0);
     let closed = flags & 1 != 0;
     // AutoCAD ends a closed spline's fit points with the first again; here it is implied.
-    if closed && fit.len() > 3 && fit.first().zip(fit.last()).is_some_and(|(a, b)| a.near(*b, 1e-12)) {
+    let closing = closed && fit.len() > 3 && fit.first().zip(fit.last()).is_some_and(|(a, b)| a.near(*b, 1e-12));
+    if closing {
         fit.pop();
     }
     let tangent = |c: i32| t.f(c).map(|_| t.p(c).xy());
     // AutoCAD writes no fit tolerance as 1e-10; read as a tolerance, an approximation could meet it.
     let tolerance = t.fd(44, 0.0);
     let tolerance = if tolerance <= 1e-10 { 0.0 } else { tolerance };
-    // A DWG fit-point record keeps fit data and its knot spacing, not knots: the converter's knots
-    // are its own clamped interpolation, so a square-root or uniform one is rebuilt as ours.
-    let spacing = match flags & 0x1e0 {
-        64 if from_dwg => Some(cadcraft_geom::KnotParam::SqrtChord),
-        128 if from_dwg => Some(cadcraft_geom::KnotParam::Uniform),
+    // The square-root or uniform knot spacing the file states for the fit data (the writer's bits).
+    let stated = match flags & 0x1e0 {
+        64 => Some(cadcraft_geom::KnotParam::SqrtChord),
+        128 => Some(cadcraft_geom::KnotParam::Uniform),
         _ => None,
     };
+    // A DWG fit-point record keeps fit data and its knot spacing, not knots: the converter's knots
+    // are its own clamped interpolation, so a square-root or uniform one is rebuilt as ours. A DXF
+    // has the curve's own knots and control points, which stay; there the spacing is for later
+    // refits.
+    let spacing = stated.filter(|_| from_dwg);
     // AutoCAD takes a 12/13 tangent with its length (for a closed spline, its tangent where it
     // closes), keeps it through fit-point edits and writes it back as it read it.
-    let fit_opts = cadcraft_geom::FitOptions { knots: spacing.unwrap_or_default(), start_tangent: tangent(12), end_tangent: tangent(13), tolerance }
+    let fit_opts = cadcraft_geom::FitOptions { knots: stated.unwrap_or_default(), start_tangent: tangent(12), end_tangent: tangent(13), tolerance }
         .sanitized_keeping_length();
+    if from_dwg && closing && fit_opts.start_tangent.is_none() && fit_opts.end_tangent.is_none() {
+        corner_at_the_first(&mut fit);
+    }
     let mut sp = Spline { degree, knots, control, weights, fit: fit.clone(), closed, fit_opts };
     // Rebuilt only while the fitter passes through the points: an open fit of up to
     // MAX_INTERP_POINTS, a closed one of one fewer (its fallback adds a point). Above that it makes
@@ -280,12 +289,19 @@ fn spline(t: &T, from_dwg: bool) -> Spline {
     // converter's output.
     let most = cadcraft_geom::MAX_INTERP_POINTS - usize::from(closed);
     let rebuilt = (2..=most).contains(&fit.len());
-    if spacing.is_some() && rebuilt || !sp.is_valid() && fit.len() >= 2 {
+    // The converter's interpolation also takes an end tangent as a direction, so one of another
+    // length than 1 is rebuilt as ours, which takes the length. Only in plan: ours has no heights.
+    let heights = t.all_f(31);
+    let level = heights.windows(2).all(|w| w.first() == w.get(1));
+    let sized = |v: Vec3| v.z == 0.0 && v.len() > 1e-12 && (v.len() - 1.0).abs() > 1e-9;
+    let stretched = from_dwg && level && [12, 13].into_iter().any(|c| t.f(c).is_some() && sized(t.p(c)));
+    if (spacing.is_some() || stretched) && rebuilt || !sp.is_valid() && fit.len() >= 2 {
         sp = Spline::fit_with_end_derivatives(&fit, sp.closed, fit_opts);
     } else if !sp.is_valid() && sp.control.len() >= 2 {
         sp = Spline::from_control(sp.control.clone(), degree);
-    } else if spacing.is_none() && fit.len() >= 3 {
-        // DXF keeps the knots, not how they were spaced: recover it for later refits.
+    } else if stated.is_none() && fit.len() >= 3 {
+        // A file that doesn't state the spacing: recover it from the knots for later refits. They
+        // don't always show it (four fit points with free ends have no knot inside).
         sp.fit_opts.knots = sp.infer_knot_param();
     }
     // The writer gives every closed spline its curve's tangents where it closes, but only one
@@ -296,6 +312,17 @@ fn spline(t: &T, from_dwg: bool) -> Spline {
         sp.fit_opts.end_tangent = None;
     }
     sp
+}
+
+/// A DWG's fit data without end tangents gives the curve free ends, so where such a spline closes
+/// it has a corner. A closed fit keeps a corner as a fit point given twice, and the one where it
+/// closes as its first: so the fit points give the curve the file has, and a refit through them
+/// keeps the corner. A list that has a fit point twice there already stays as it is.
+fn corner_at_the_first(fit: &mut Vec<Vec2>) {
+    let Some(first) = fit.first().copied() else { return };
+    if [fit.get(1), fit.last()].into_iter().flatten().all(|q| !q.near(first, 1e-12)) {
+        fit.insert(0, first);
+    }
 }
 
 /// A closed spline that keeps a tangent where it closes: AutoCAD's closed fit spline, with three
@@ -358,39 +385,7 @@ pub(super) fn entity_with_table_budget(
         }
         "MTEXT" => EntityKind::MText(mtext_from(tags, &c)),
         "ATTDEF" => EntityKind::AttDef(attdef(tags, &mut c)),
-        "INSERT" => {
-            // A mirrored block reference comes with extrusion (0,0,-1): its insertion point, scale,
-            // rotation and column spacing are in that OCS, where x runs the other way. In the WCS that
-            // is the mirrored point, a negative x scale, the opposite rotation and a negative column
-            // spacing. Noise of up to 1e-3 in the extrusion's x/y moves the projection by ~1e-7 of the
-            // size, so it still counts as mirrored. A truly tilted extrusion (block plane not parallel
-            // to XY) needs the full 3D block transform, which Insert cannot hold; it is left as read,
-            // and so are its ATTRIBs facing up (`reference_left_tilted`).
-            let n = c.extrusion;
-            let mirrored = mirrored_reference(n);
-            let mut p = t.p(10);
-            let mut scale = Vec3::new(t.fd(41, 1.0), t.fd(42, 1.0), t.fd(43, 1.0));
-            let mut rotation = t.fd(50, 0.0).to_radians();
-            let mut col_spacing = t.fd(44, 0.0);
-            if mirrored {
-                p = ocs(&c, p);
-                scale.x = -scale.x;
-                rotation = -rotation;
-                col_spacing = -col_spacing;
-            }
-            EntityKind::Insert(Insert {
-                block: t.s(2).unwrap_or_default(),
-                insert: p,
-                scale,
-                rotation,
-                attribs: Vec::new(),
-                cols: t.i(70).unwrap_or(1).clamp(1, 10_000) as u32,
-                rows: t.i(71).unwrap_or(1).clamp(1, 10_000) as u32,
-                col_spacing,
-                row_spacing: t.fd(45, 0.0),
-                clip: None,
-            })
-        }
+        "INSERT" => EntityKind::Insert(block_reference(&t, &c)),
         "DIMENSION" => {
             let ty = t.i(70).unwrap_or(0) & 0x0f;
             let kind = match ty {
@@ -400,7 +395,19 @@ pub(super) fn entity_with_table_budget(
                 3 => DimKind::Diameter,
                 4 => DimKind::Radius,
                 5 => DimKind::Angular3P,
-                6 => DimKind::Ordinate { x_type: t.i(70).unwrap_or(0) & 64 != 0 },
+                // Group 51 is minus the angle from the OCS X axis to the UCS X axis.
+                // Tilt can make the projected axes oblique, so project the measured one.
+                // Without the group, keep measuring along the world axes as before.
+                6 => {
+                    let x_type = t.i(70).unwrap_or(0) & 64 != 0;
+                    let angle = t.f(51);
+                    let mut kind = DimKind::Ordinate { x_type, rotation: -angle.unwrap_or_default().to_radians() };
+                    if angle.is_some() {
+                        let m = Mat4::ocs(c.extrusion).m;
+                        kind.transform_ordinate_axis(&Mat3 { a: m[0][0], b: m[1][0], c: m[0][1], d: m[1][1], ..Mat3::IDENTITY });
+                    }
+                    kind
+                }
                 8 => DimKind::ArcLength,
                 _ => DimKind::Aligned,
             };
@@ -476,8 +483,12 @@ pub(super) fn entity_with_table_budget(
                 if !h.solid {
                     h.angle = plan_angle(h.angle);
                 }
+                // Project the direction before reflecting the highlight around it.
+                // A tilted plane foreshortens one axis, so turning first would
+                // change the angle between the gradient and its highlight.
                 if let Some(g) = h.gradient.as_mut() {
-                    g.angle = plan_angle(g.angle);
+                    let direction = plan_angle(g.angle);
+                    g.angle = if n.z < 0.0 { cadcraft_geom::norm_angle(direction - 2.0 * g.highlight_turn()) } else { direction };
                 }
                 h.origin = m.apply(Vec3::new(h.origin.x, h.origin.y, h.elevation)).xy();
                 if count > 0 {
@@ -487,7 +498,8 @@ pub(super) fn entity_with_table_budget(
             } else if c.extrusion.z < 0.0
                 && let EntityKind::Hatch(h) = &mut k
             {
-                // Boundary in the mirrored OCS, like LWPOLYLINE; the pattern direction mirrors too.
+                // Boundary in the mirrored OCS, like LWPOLYLINE; the pattern and gradient
+                // directions mirror too.
                 for v in h.loops.iter_mut().flat_map(|l| l.vertices.iter_mut()) {
                     v.p.x = -v.p.x;
                     v.bulge = -v.bulge;
@@ -496,6 +508,9 @@ pub(super) fn entity_with_table_budget(
                     let ocs_angle = h.angle;
                     h.angle = cadcraft_geom::norm_angle(std::f64::consts::PI - h.angle);
                     super::hatch::mirror_pattern_lines(&mut h.pattern_lines, h.origin, h.scale, ocs_angle, h.angle);
+                }
+                if let Some(g) = h.gradient.as_mut() {
+                    g.angle = g.mirrored_angle(std::f64::consts::PI);
                 }
             }
             k
@@ -543,7 +558,7 @@ pub(super) fn entity_with_table_budget(
             // A rectangular boundary (type 1) is stored as two opposite corners: the rectangle
             // between them, in pixel space, so that it turns with the image's vectors.
             // The boundary type outside application groups, whose codes are the application's.
-            let kind = super::common::outside_app(t.0).find(|(_, g)| g.code == 71).map(|(_, g)| g.i64());
+            let kind = outside_app(t.0).find(|(_, g)| g.code == 71).map(|(_, g)| g.i64());
             if kind == Some(1)
                 && let [a, c] = clip[..]
             {
@@ -728,7 +743,7 @@ pub(super) fn plot_style_names(secs: &[craft_dxf::SectionRef<'_>]) -> HashMap<St
 pub(super) fn entity_plot_style(tags: &[Tag], rx: &Rx) -> Option<String> {
     let mut in_entity = false;
     let mut by_block = false;
-    for t in tags {
+    for (_, t) in outside_app(&entity_groups(tags)) {
         if t.code == 100 {
             if in_entity {
                 break;
@@ -756,6 +771,7 @@ pub(super) fn entity_extras(kind: &str, tags: &[Tag], h: Handle, k: &mut EntityK
         }
         ("DIMENSION", EntityKind::Dimension(dm)) => {
             dm.overrides = crate::dxf_ext::read_dstyle(tags, &rx.styles, &rx.brs, &rx.ltypes);
+            crate::dxf_ext::restore_true_colors(tags, &mut dm.overrides);
             if dm.overrides.get("textInside") == Some(&serde_json::Value::Bool(true))
                 && let Some(before) = crate::dxf_ext::read_text_inside_before(tags)
             {
@@ -780,6 +796,7 @@ pub(super) fn entity_extras(kind: &str, tags: &[Tag], h: Handle, k: &mut EntityK
         // A leader carries the same `ACAD` DSTYLE overrides as a dimension (#3721).
         ("LEADER", EntityKind::Leader(l)) => {
             l.overrides = crate::dxf_ext::read_dstyle(tags, &rx.styles, &rx.brs, &rx.ltypes);
+            crate::dxf_ext::restore_true_colors(tags, &mut l.overrides);
         }
         ("ACAD_TABLE", EntityKind::Table(_)) => {
             let t = T(tags);
@@ -790,7 +807,7 @@ pub(super) fn entity_extras(kind: &str, tags: &[Tag], h: Handle, k: &mut EntityK
             let ours = crate::dxf_ext::xdata(tags, crate::dxf_ext::APP).iter().any(|t| t.code == 1000 && t.str() == "TABLE");
             if !ours {
                 let style = t.s(342).map(|sh| sh.trim().to_ascii_uppercase()).unwrap_or_default();
-                rx.table_style_fix.push((h, style, crate::dxf_table::rows_off(tags)));
+                rx.table_style_fix.push((h, style, crate::dxf_table::rows_off(tags), crate::dxf_table::own_row_text_heights(tags)));
                 if let (Some(b), Some(groups)) = (t.s(2), keepable_table_groups(tags)) {
                     let b = b.to_ascii_uppercase();
                     *rx.table_keep_blocks.entry(b.clone()).or_default() += 1;
@@ -810,6 +827,12 @@ pub(super) fn entity_extras(kind: &str, tags: &[Tag], h: Handle, k: &mut EntityK
         }
         ("MULTILEADER" | "MLEADER", EntityKind::MLeader(m)) => {
             let pending = crate::dxf_mleader::resolve(tags, m, &rx.styles, &rx.brs);
+            // Groups the model lacks are not kept beside it: the entity is written from the model.
+            if pending.cut
+                && let Some(records) = rx.records_of.as_mut()
+            {
+                records.remove(&h);
+            }
             if let Some(b) = &m.block {
                 rx.inserted.insert(b.block.to_ascii_uppercase());
             }
@@ -932,6 +955,41 @@ pub(super) fn polyline_entity(
     Some((c, k, extra))
 }
 
+/// The block reference the `AcDbBlockReference` groups `t` give an entity with `c`'s extrusion.
+pub(super) fn block_reference(t: &T, c: &Common) -> Insert {
+    // A mirrored block reference comes with extrusion (0,0,-1): its insertion point, scale,
+    // rotation and column spacing are in that OCS, where x runs the other way. In the WCS that
+    // is the mirrored point, a negative x scale, the opposite rotation and a negative column
+    // spacing. Noise of up to 1e-3 in the extrusion's x/y moves the projection by ~1e-7 of the
+    // size, so it still counts as mirrored. A truly tilted extrusion (block plane not parallel
+    // to XY) needs the full 3D block transform, which Insert cannot hold; it is left as read,
+    // and so are its ATTRIBs facing up (`reference_left_tilted`).
+    let n = c.extrusion;
+    let mirrored = mirrored_reference(n);
+    let mut p = t.p(10);
+    let mut scale = Vec3::new(t.fd(41, 1.0), t.fd(42, 1.0), t.fd(43, 1.0));
+    let mut rotation = t.fd(50, 0.0).to_radians();
+    let mut col_spacing = t.fd(44, 0.0);
+    if mirrored {
+        p = ocs(c, p);
+        scale.x = -scale.x;
+        rotation = -rotation;
+        col_spacing = -col_spacing;
+    }
+    Insert {
+        block: t.s(2).unwrap_or_default(),
+        insert: p,
+        scale,
+        rotation,
+        attribs: Vec::new(),
+        cols: t.i(70).unwrap_or(1).clamp(1, 10_000) as u32,
+        rows: t.i(71).unwrap_or(1).clamp(1, 10_000) as u32,
+        col_spacing,
+        row_spacing: t.fd(45, 0.0),
+        clip: None,
+    }
+}
+
 /// Whether a block reference with extrusion `n` is mirrored: (0,0,-1), up to noise of 1e-3 in x and
 /// y. The INSERT arm maps such a reference's point, scale, rotation and column spacing.
 fn mirrored_reference(n: Vec3) -> bool {
@@ -967,8 +1025,9 @@ pub(super) fn insert_attribs(recs: &[(String, &[Tag])], i: &mut usize, left_tilt
             // A multiline attribute has its text as embedded MTEXT after its own groups.
             let (own, embedded) = split_embedded(t2);
             let multiline = multiline_attrib(embedded, &common(&tt));
+            let text_groups = attrib_text_groups(own, multiline.is_some());
             let own = T(own);
-            let mut text = text_from(&own, true);
+            let mut text = text_from(&T(&text_groups), true);
             // An ATTRIB keeps no plane of its own: one in a tilted plane is drawn as seen from above,
             // unless its reference is left in its own tilted plane.
             if !left_tilted {
@@ -986,7 +1045,7 @@ pub(super) fn insert_attribs(recs: &[(String, &[Tag])], i: &mut usize, left_tilt
                 props: attrib_props(&tt),
                 multiline,
                 // Hidden (group 60) with its definition by a visibility state.
-                modes: AttribModes { hidden: own.i(60).unwrap_or(0) & 1 != 0, ..attrib_modes(own.0) },
+                modes: AttribModes { hidden: first_outside_app(own.0, 60).map_or(0, Tag::i64) & 1 != 0, ..attrib_modes(own.0) },
             });
             *i += 1;
         } else {

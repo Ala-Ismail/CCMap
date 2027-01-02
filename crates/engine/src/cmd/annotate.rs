@@ -32,7 +32,7 @@ use edit::{
 };
 use linear::{ChainM, LinearM, MAX_CHAIN, OrdinateM, run_aligned, run_baseline, run_continue, run_linear, run_ordinate};
 use mleader::{MLeaderM, run_leader, run_mleader};
-use qleader::{QLeaderM, run_qleader};
+use qleader::{QLeaderM, run_qleader, run_qleader_settings};
 use radial::{RadialM, run_diameter, run_radius};
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -70,7 +70,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("dimordinate", "Ordinate", run_ordinate)
             .menu(&["Dimension", "Ordinate"])
             .alias(&["dor", "dimord"])
-            .params("{feature, leader, xtype?: bool}")
+            .params("{feature, leader, xtype?: bool, origin?: [x, y]} (measures from `origin`, by default 0,0: `feature` and `leader` are world coordinates)")
             .interactive(|_| Ok(Box::new(OrdinateM::default()))),
         CommandSpec::new("dimcontinue", "Continue", run_continue)
             .menu(&["Dimension", "Continue"])
@@ -94,25 +94,31 @@ pub fn specs() -> Vec<CommandSpec> {
             .menu(&["Dimension", "Multileader"])
             .alias(&["mld"])
             .params("{points: [[arrow], ..., [landing]] ([location] with leaderType none), text?, leaderType?: straight|spline|none, block?: name, blockAttach?: center|insertion}")
+            .takes(&["points", "text", "leaderType", "block", "blockAttach"])
             .interactive(|s| Ok(Box::new(MLeaderM::new(s)))),
         CommandSpec::new("leader", "Leader", run_leader)
             .alias(&["lead"])
             .params("{points: [[x,y]...], text?}")
+            .takes(&["points", "text"])
             .interactive(|_| Ok(Box::new(leader::LeaderM::default()))),
         CommandSpec::new("qleader", "Quick Leader", run_qleader)
             .alias(&["le"])
-            .params("{points: [[x,y], [x,y], [x,y]?] (2 or 3), width?: text width (default 0), text?: lines split at \\n}")
-            .interactive(|_| Ok(Box::new(QLeaderM::default()))),
+            .params("{points: [[x,y]...] (2 up to Number of Points in qleader.settings, 3 by default), width?: text width (default 0), text?: lines split at \\n} (multiline text or none, whatever the annotation type and reuse settings)")
+            .takes(&["points", "width", "text"])
+            .interactive(|s| Ok(Box::new(QLeaderM::new(s)))),
+        CommandSpec::new("qleader.settings", "Leader Settings", run_qleader_settings).params(
+            "{annotation?: mtext|copy|tolerance|block|none, promptWidth?, leftJustify?, reuse?: none|next|current, leader?: straight|spline, arrowhead?: name|null, maxPoints?: 2..64|noLimit, firstAngle?, secondAngle?: degrees (0 = any), attachLeft?, attachRight?: topOfTopLine|middleOfTopLine|middleOfText|middleOfBottomLine|bottomOfBottomLine, underline?, reused?: false forgets the annotation kept for reuse}",
+        ),
         CommandSpec::new("dimstyle.update", "Update", run_update)
             .menu(&["Dimension", "Update"])
-            .params("{handles?} → {updated, locked: dimensions left as they are (on a locked layer, or outside the working set of a reference edited in place), message?}")
+            .params("{handles?} → {updated: how many dimensions and leaders took the current style, locked: those left as they are (on a locked layer, or outside the working set of a reference edited in place), message?}")
             .interactive(|_| Ok(Box::new(SelectRun::new("dimstyle.update", "DIMSTYLE")))),
         CommandSpec::new("dimoverride", "Override", run_override)
             .menu(&["Dimension", "Override"])
             .alias(&["dov", "dimover"])
             .params(
                 "{handles?, <DimStyle fields or DIM* variables: values>, clear?: bool, text?: override text} \
-                 → {changed: how many dimensions it changed (other objects are left as they are), locked: dimensions left as they are \
+                 → {changed: how many dimensions and leaders it changed (`text` is for dimensions only; other objects are left as they are), locked: those left as they are \
                  (on a locked layer, or outside the working set of a reference edited in place), ignored?: names it did not take, message?}",
             )
             .interactive(|s| Ok(Box::new(OverrideM::new(s)))),

@@ -67,9 +67,12 @@ fn palette(app: CadApp) -> egui_kittest::Harness<'static, CadApp> {
 
 /// Focus the attribute field showing `shown` and key `text` into it, leaving it uncommitted.
 fn type_pending(harness: &mut egui_kittest::Harness<'_, CadApp>, shown: &str, text: &str) {
-    use egui_kittest::kittest::Queryable;
-    let field =
-        harness.get_all_by_role(egui::accesskit::Role::TextInput).find(|n| n.value().as_deref() == Some(shown)).expect("the attribute's field");
+    use egui_kittest::kittest::{NodeT, Queryable};
+    let field = harness
+        .get_all_by_role(egui::accesskit::Role::TextInput)
+        .filter(|node| !node.accesskit_node().is_hidden())
+        .find(|n| n.value().as_deref() == Some(shown))
+        .expect("the attribute's field");
     field.focus();
     harness.run();
     harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
@@ -79,8 +82,12 @@ fn type_pending(harness: &mut egui_kittest::Harness<'_, CadApp>, shown: &str, te
 
 /// The texts the text fields show, the command line's included.
 fn fields(harness: &egui_kittest::Harness<'_, CadApp>) -> Vec<String> {
-    use egui_kittest::kittest::Queryable;
-    let mut vs: Vec<String> = harness.get_all_by_role(egui::accesskit::Role::TextInput).filter_map(|n| n.value()).collect();
+    use egui_kittest::kittest::{NodeT, Queryable};
+    let mut vs: Vec<String> = harness
+        .get_all_by_role(egui::accesskit::Role::TextInput)
+        .filter(|node| !node.accesskit_node().is_hidden())
+        .filter_map(|n| n.value())
+        .collect();
     vs.sort();
     vs
 }
@@ -174,7 +181,7 @@ fn the_attribute_menu_cancels_an_active_command_and_opens_the_editor() {
 #[test]
 fn an_attribute_with_line_breaks_can_be_edited_with_the_keyboard() {
     use egui::accesskit::Role;
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
 
     let (mut app, handle) = app_with_reference();
     app.run("attedit", json!({ "handle": handle.hex(), "at": { "1": "old\nnote" } })).unwrap();
@@ -186,6 +193,7 @@ fn an_attribute_with_line_breaks_can_be_edited_with_the_keyboard() {
     let note = harness
         .query_all_by_role(Role::TextInput)
         .chain(harness.query_all_by_role(Role::MultilineTextInput))
+        .filter(|node| !node.accesskit_node().is_hidden())
         .find(|node| node.value().as_deref() == Some("old\nnote"))
         .expect("the note editor");
     note.focus();
@@ -198,7 +206,7 @@ fn an_attribute_with_line_breaks_can_be_edited_with_the_keyboard() {
     harness.run();
 
     assert_eq!(harness.state().attedit.rows[1].typed, "first\nsecond");
-    let editor = harness.get_by_role_and_label(Role::Window, "Attribute Editor");
+    let editor = harness.get_by_role_and_label(Role::Dialog, "Attribute Editor");
     editor.get_by_role_and_label(Role::MultilineTextInput, "NOTE");
     editor.get_by_role_and_label(Role::TextInput, "NO");
     editor.get_by_label("Apply").click();
@@ -748,13 +756,20 @@ fn appearance_tabs_edit_the_current_attribute_with_one_undo() {
     let before = cadcraft_engine::attributes(app.session.doc().unwrap(), h);
     let mut harness = palette(app);
     harness.run();
-    harness.get_by_role_and_label(Role::Window, "Attribute Editor").get_by_label("Properties").click();
+    harness.get_by_role_and_label(Role::Dialog, "Attribute Editor").get_by_label("Properties").click();
     harness.run();
-    harness.get_by_role_and_label(Role::Window, "Attribute Editor").get_by_label("Layer: 0").click();
+    let layer = harness.get_by_role_and_label(Role::Dialog, "Attribute Editor").get_by_role_and_label(Role::ComboBox, "Layer");
+    assert_eq!(layer.value().as_deref(), Some("0"));
+    layer.click();
+    harness.run_steps(3);
+    // The drawing starts with 0 and Defpoints, followed by Labels.
+    for _ in 0..2 {
+        harness.key_press(egui::Key::ArrowDown);
+        harness.run_steps(3);
+    }
+    harness.key_press(egui::Key::Enter);
     harness.run();
-    harness.get_by_label("Labels").click();
-    harness.run();
-    harness.get_by_role_and_label(Role::Window, "Attribute Editor").get_by_label("Color: ByLayer").click();
+    harness.get_by_role_and_label(Role::Dialog, "Attribute Editor").get_by_label("Color: ByLayer").click();
     harness.run();
     harness.get_by_role_and_label(Role::TextInput, "ACI").focus();
     harness.run();
@@ -762,14 +777,14 @@ fn appearance_tabs_edit_the_current_attribute_with_one_undo() {
     harness.run();
     harness.get_by_role_and_label(Role::Button, "Set").click();
     harness.run();
-    harness.get_by_role_and_label(Role::Window, "Attribute Editor").get_by_label("Text Options").click();
+    harness.get_by_role_and_label(Role::Dialog, "Attribute Editor").get_by_label("Text Options").click();
     harness.run();
-    harness.get_by_role_and_label(Role::Window, "Attribute Editor").get_by_role_and_label(Role::TextInput, "Height").focus();
+    harness.get_by_role_and_label(Role::Dialog, "Attribute Editor").get_by_role_and_label(Role::TextInput, "Height").focus();
     harness.run();
     harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
     harness.event(egui::Event::Text("3.75".into()));
     harness.run();
-    harness.get_by_role_and_label(Role::Window, "Attribute Editor").get_by_label("Apply").click();
+    harness.get_by_role_and_label(Role::Dialog, "Attribute Editor").get_by_label("Apply").click();
     harness.run();
     let after = cadcraft_engine::attributes(harness.state().session.doc().unwrap(), h);
     assert_eq!(after[0], before[0]);
@@ -782,6 +797,7 @@ fn appearance_tabs_edit_the_current_attribute_with_one_undo() {
 
 #[test]
 fn individual_attribute_palette_changes_only_the_chosen_row() {
+    use egui::accesskit::Role;
     use egui_kittest::kittest::Queryable;
     let (mut app, h) = app_with_reference();
     app.session.doc_mut().unwrap().ensure_layer("Labels");
@@ -789,11 +805,19 @@ fn individual_attribute_palette_changes_only_the_chosen_row() {
     harness.run();
     harness.get_by_label("NO Properties").click();
     harness.run();
-    harness.get_by_label("Layer: 0").click();
+    harness.get_all_by_role_and_label(Role::ComboBox, "Layer").nth(1).expect("attribute layer").scroll_to_me();
     harness.run();
-    harness.get_by_label("Labels").click();
-    harness.run();
-    harness.get_by_label("Layer: Labels");
+    // The block layer precedes the expanded attribute's layer.
+    let layer = harness.get_all_by_role_and_label(Role::ComboBox, "Layer").nth(1).expect("attribute layer");
+    assert_eq!(layer.value().as_deref(), Some("0"));
+    layer.focus();
+    harness.run_steps(3);
+    // The drawing starts with 0 and Defpoints, followed by Labels.
+    for _ in 0..2 {
+        harness.key_press(egui::Key::ArrowDown);
+        harness.run_steps(3);
+    }
+    assert_eq!(harness.get_all_by_role_and_label(Role::ComboBox, "Layer").nth(1).expect("attribute layer").value().as_deref(), Some("Labels"));
     harness.get_by_label("Apply").scroll_to_me();
     harness.run();
     harness.get_by_label("Apply").click();
@@ -801,4 +825,52 @@ fn individual_attribute_palette_changes_only_the_chosen_row() {
     let after = cadcraft_engine::attributes(harness.state().session.doc().unwrap(), h);
     assert_eq!(after[0].record.props.layer.as_deref(), Some("Labels"), "{:?}", harness.state().session.log);
     assert!(after[1].record.props.is_empty());
+}
+
+#[test]
+fn battman_shows_the_live_tags_until_the_block_editor_closes() {
+    use egui_kittest::kittest::Queryable;
+    let (mut app, _) = app_with_reference();
+    app.run("bedit", json!({"name":"Tag"})).unwrap();
+    app.run("battman", json!({"name":"Tag","action":"edit","tag":"NO","newTag":"LIVE_TAG"})).unwrap();
+    app.ui.dialog = Some("battman".into());
+    let mut h = palette(app);
+    h.run_steps(3);
+    assert!(h.query_by_label("LIVE_TAG").is_some());
+    h.state_mut().run("battman", json!({"name":"Tag","action":"remove","tag":"LIVE_TAG"})).unwrap();
+    h.state_mut().run("battman", json!({"name":"Tag","action":"remove","tag":"NOTE"})).unwrap();
+    h.run_steps(3);
+    assert!(h.query_by_label("This drawing has no blocks with attributes.").is_some());
+}
+
+#[test]
+fn battman_layer_down_then_escape_leaves_attribute_unchanged() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+
+    let (mut app, h_ref) = app_with_reference();
+    app.run("layer.new", json!({ "name": "Walls" })).unwrap();
+    app.ui.dialog = Some("battman".into());
+    let before_rev = app.session.state().unwrap().revision;
+    let mut harness = egui_kittest::Harness::builder().with_context_setup(install_headless).with_size(egui::vec2(1200.0, 800.0)).build_ui_state(
+        |ui, app: &mut CadApp| {
+            app.logic(ui.ctx());
+            cadcraft_ui_egui::dialogs::show(app, ui.ctx());
+        },
+        app,
+    );
+    harness.run_steps(5);
+    harness.get_by_role_and_label(Role::ComboBox, "Layer").click();
+    harness.run_steps(3);
+    harness.key_press(egui::Key::ArrowDown);
+    harness.run_steps(3);
+    harness.key_press(egui::Key::Escape);
+    harness.run_steps(3);
+    let state = harness.state().session.state().unwrap();
+    assert_eq!(state.revision, before_rev, "browsing and escaping BATTMAN Layer must not run edits");
+    let EntityKind::Insert(ins) = &state.doc.entity(h_ref).unwrap().kind else { panic!("expected insert") };
+    assert!(ins.attribs[0].props.layer.is_none(), "reference attribute layer stayed untouched");
+    let def_layer =
+        state.doc.blocks.get("Tag").unwrap().entities.iter().find_map(|e| matches!(e.kind, EntityKind::AttDef(_)).then_some(e.common.layer.as_str()));
+    assert_eq!(def_layer, Some("0"));
 }

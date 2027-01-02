@@ -1,3 +1,4 @@
+mod cubics;
 mod offset;
 
 use serde::{Deserialize, Serialize};
@@ -72,6 +73,36 @@ impl Spline {
     /// for the curve's).
     pub fn wraps(&self) -> bool {
         self.closed && self.knots.first() != self.knots.get(self.degree)
+    }
+
+    /// A chain of cubic Béziers, each starting where the one before it ends, as the SVG importer
+    /// builds it from a path: a valid cubic without weights or fit points, clamped at both ends,
+    /// with at least one join and every join a knot exactly three times over. Knots count as
+    /// equal within [`crate::EPS`] of the range, so a chain whose knots a file rescaled still is
+    /// one. Closing a chain with a straight span (`Spline::joined`) keeps it one. A single
+    /// Bézier, with no join, is not, and neither is a fit-point spline with kinks, whose pieces
+    /// can have the same knots.
+    pub fn is_bezier_chain(&self) -> bool {
+        if !(self.degree == 3 && self.weights.is_empty() && self.fit.is_empty() && self.is_valid()) {
+            return false;
+        }
+        let (lo, hi) = self.domain();
+        if !(hi > lo && (hi - lo).is_finite()) {
+            return false;
+        }
+        let tol = crate::EPS * (hi - lo);
+        // The distinct knots, each with how often it appears.
+        let mut runs: Vec<(f64, usize)> = Vec::new();
+        for &k in &self.knots {
+            match runs.last_mut() {
+                Some((at, n)) if k - *at <= tol => *n += 1,
+                _ => runs.push((k, 1)),
+            }
+        }
+        let [(first, 4), inner @ .., (last, 4)] = runs.as_slice() else {
+            return false;
+        };
+        (*first - lo).abs() <= tol && (*last - hi).abs() <= tol && !inner.is_empty() && inner.iter().all(|(_, n)| *n == 3)
     }
 
     /// The ends meet with the same first derivative (to 1e-9 of its length). The spline must be
@@ -532,13 +563,13 @@ impl Spline {
     }
 
     /// The non-empty knot spans the curve is defined over, in parameter order.
-    fn knot_spans(&self) -> impl Iterator<Item = (f64, f64)> + '_ {
+    pub(crate) fn knot_spans(&self) -> impl Iterator<Item = (f64, f64)> + '_ {
         self.indexed_knot_spans().map(|(_, a, b)| (a, b))
     }
 
     /// The non-empty knot spans with the index of the first of the `degree + 1` control points
     /// that shape each.
-    fn indexed_knot_spans(&self) -> impl Iterator<Item = (usize, f64, f64)> + '_ {
+    pub(crate) fn indexed_knot_spans(&self) -> impl Iterator<Item = (usize, f64, f64)> + '_ {
         let knots = self.knots.get(self.degree..=self.control.len()).unwrap_or(&[]);
         knots.windows(2).enumerate().filter_map(|(j, w)| w.first().zip(w.get(1)).map(|(a, b)| (j, *a, *b)).filter(|(_, a, b)| b > a))
     }

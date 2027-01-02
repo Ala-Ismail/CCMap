@@ -45,6 +45,29 @@ fn fit_options_roundtrip_through_dxf() {
 }
 
 #[test]
+fn a_dxf_keeps_the_spacing_of_a_fit_spline_whose_knots_do_not_show_it() {
+    // The knots are the same for every spacing here: no knot inside (four points; two points and
+    // a tangent) or the fit points laid out evenly about the middle.
+    let even = [(10.0, 45.0), (30.0, 60.0), (50.0, 65.0), (70.0, 60.0), (90.0, 45.0)];
+    let cases: [(&[(f64, f64)], Option<Vec2>); 3] =
+        [(&[(0.0, 0.0), (2.0, 3.0), (5.0, -1.0), (8.0, 2.0)], None), (&[(10.0, 45.0), (90.0, 60.0)], Some(Vec2::new(1.0, 3.0))), (&even, None)];
+    for knots in KnotParam::ALL {
+        for (fit, start_tangent) in cases {
+            let fit: Vec<Vec2> = fit.iter().map(|(x, y)| Vec2::new(*x, *y)).collect();
+            let r = roundtrip(&Spline::fit_with(&fit, false, FitOptions { knots, start_tangent, ..FitOptions::default() }));
+            assert_eq!(r.fit_opts.knots, knots, "{} fit points", fit.len());
+            // So the next fit-point edit, which rebuilds the curve from them, starts from this curve.
+            let again = r.refit(&r.fit, false);
+            let (lo, hi) = r.domain();
+            for i in 0..=20 {
+                let t = lo + (hi - lo) * f64::from(i) / 20.0;
+                assert!(again.eval(t).near(r.eval(t), 1e-9), "{knots:?}, {} fit points: rebuilding moves the curve", fit.len());
+            }
+        }
+    }
+}
+
+#[test]
 fn fit_data_is_written_with_the_documented_groups() {
     let sp = Spline::fit_with(
         &[Vec2::ZERO, Vec2::new(4.0, 0.0), Vec2::new(8.0, 2.0)],
@@ -134,5 +157,26 @@ fn a_fit_only_spline_takes_its_end_tangents_with_their_length() {
         let again = roundtrip(&r);
         assert_eq!((again.fit_opts.start_tangent, again.fit_opts.end_tangent), (v(start), v(end)));
         assert!(again.control.iter().zip(&r.control).all(|(a, b)| a.near(*b, 1e-12)));
+    }
+}
+
+/// An end tangent's length shapes the curve, so a DWG brings back the same curve, not the one a unit
+/// tangent in that direction gives.
+#[test]
+#[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+fn a_dwg_keeps_the_curve_of_a_fit_spline_whose_end_tangents_are_not_units() {
+    cadcraft_io::dwg_worker::allow_in_process();
+    let fit = [Vec2::new(0.0, 0.0), Vec2::new(4.0, 0.0), Vec2::new(8.0, 2.0), Vec2::new(12.0, 1.0)];
+    let opts = FitOptions { start_tangent: Some(Vec2::new(0.0, 3.0)), end_tangent: Some(Vec2::new(0.5, -0.5)), ..FitOptions::default() };
+    let sp = Spline::fit_with_end_derivatives(&fit, false, opts);
+    let mut d = Drawing::new_metric();
+    d.add(&Space::Model, Common::default(), EntityKind::Spline(sp.clone())).unwrap();
+    for version in [cadcraft_io::Version::R2000, cadcraft_io::Version::R2018] {
+        let dwg = cadcraft_io::write_with(&d, "t.dwg", &cadcraft_io::SaveOptions { version: Some(version), binary: false }).unwrap();
+        let back = cadcraft_io::read(&dwg, "t.dwg").unwrap();
+        let Some(EntityKind::Spline(r)) = back.model.iter().map(|e| e.kind.clone()).next() else { panic!("no spline") };
+        assert_eq!(r.fit.len(), fit.len(), "{version:?}");
+        assert_eq!(r.control.len(), sp.control.len(), "{version:?}");
+        assert!(r.control.iter().zip(&sp.control).all(|(a, b)| a.near(*b, 1e-6)), "{version:?}: {:?} vs {:?}", r.control, sp.control);
     }
 }

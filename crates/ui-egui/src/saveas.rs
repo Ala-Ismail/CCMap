@@ -19,11 +19,12 @@ pub enum FileType {
     Dwt,
     Svg,
     Png,
+    Jpeg,
     Pdf,
 }
 
 impl FileType {
-    pub const ALL: [FileType; 6] = [FileType::Dxf, FileType::Dwg, FileType::Dwt, FileType::Svg, FileType::Png, FileType::Pdf];
+    pub const ALL: [FileType; 7] = [FileType::Dxf, FileType::Dwg, FileType::Dwt, FileType::Svg, FileType::Png, FileType::Jpeg, FileType::Pdf];
 
     /// The file extension, without the dot.
     pub fn ext(self) -> &'static str {
@@ -33,6 +34,7 @@ impl FileType {
             FileType::Dwt => "dwt",
             FileType::Svg => "svg",
             FileType::Png => "png",
+            FileType::Jpeg => "jpg",
             FileType::Pdf => "pdf",
         }
     }
@@ -45,14 +47,15 @@ impl FileType {
             FileType::Dwt => crate::tl!("Drawing Template (DWT)"),
             FileType::Svg => "SVG",
             FileType::Png => "PNG",
+            FileType::Jpeg => "JPEG",
             FileType::Pdf => "PDF",
         }
     }
 
-    /// The type of an extension.
+    /// The type of an extension (`jpeg` is JPEG too).
     pub fn from_ext(ext: &str) -> Option<FileType> {
         let ext = ext.trim().trim_start_matches('.');
-        FileType::ALL.into_iter().find(|t| t.ext().eq_ignore_ascii_case(ext))
+        FileType::ALL.into_iter().find(|t| t.ext().eq_ignore_ascii_case(ext) || (*t == FileType::Jpeg && ext.eq_ignore_ascii_case("jpeg")))
     }
 
     /// A drawing file whose version the dialog asks for (DXF, DWG).
@@ -126,8 +129,11 @@ pub fn open(app: &mut CadApp) {
 
 /// `path` with the chosen type's extension: kept when the picker gave it (any case), added
 /// otherwise (`plan.dwg` saved as DXF is `plan.dwg.dxf`), so the type chosen is the type written.
+/// `.jpeg` is kept for `jpg`: both write JPEG.
 pub(crate) fn with_extension(path: &str, ext: &str) -> String {
-    let has = std::path::Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case(ext));
+    let has = std::path::Path::new(path)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case(ext) || (ext.eq_ignore_ascii_case("jpg") && e.eq_ignore_ascii_case("jpeg")));
     if has { path.to_string() } else { format!("{path}.{ext}") }
 }
 
@@ -163,7 +169,7 @@ pub fn save(app: &mut CadApp) -> Option<bool> {
     let saved = std::rc::Rc::new(std::cell::Cell::new(false));
     let flag = saved.clone();
     let name = st.suggested_name(&title);
-    let r = app.pick_then(crate::Pick::Save(name), move |app, path| {
+    let r = app.pick_then(crate::Pick::SaveAs(name), move |app, path| {
         let r = destination(&path, st.file_type.ext()).and_then(|p| {
             let params = st.params(&p);
             // Onto the drawing's own file, which another program changed: ask first.
@@ -247,7 +253,7 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
             if !st.file_type.versioned() && st.file_type != FileType::Dwt {
                 note(ui, crate::tl!("An export of the drawing as shown: the drawing keeps its own file."));
             }
-            ui.separator();
+            crate::dialogs::rule(ui);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     save_clicked = ui.button(crate::tl!("Save...")).clicked();
@@ -255,13 +261,26 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
                 });
             });
         });
-    app.saveas = Some(st);
+    app.saveas = Some(st.clone());
     // Closed once saved, or when there is no picker to ask (the command line says how to save).
     if cancel || (save_clicked && save(app) != Some(false)) {
         *open = false;
+        // A picker that answers later may still be cancelled.
+        if !cancel && let Some(pending) = &mut app.pending_pick {
+            pending.not_done = Some(Box::new(move |app| reopen(app, st)));
+        }
     }
     if !*open {
         app.saveas = None;
+    }
+}
+
+/// Show the window again with the choices `st` after a picker that saved nothing, unless another
+/// drawing or dialog has taken its place.
+fn reopen(app: &mut CadApp, st: SaveAsState) {
+    if app.ui.dialog.is_none() && st.drawing_uid == app.session.state().ok().map(|s| s.uid) {
+        app.saveas = Some(st);
+        app.ui.dialog = Some("saveas".into());
     }
 }
 

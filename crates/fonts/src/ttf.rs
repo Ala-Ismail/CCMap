@@ -126,6 +126,14 @@ impl Face {
         let map = f.charmap();
         chars.iter().map(|c| map.map(*c).map(skrifa::GlyphId::to_u32)).collect()
     }
+    /// Every family / typographic-family / full name record of the face, normalised
+    /// (lowercase, spaces, hyphens and underscores removed), in record order. A face
+    /// localises its name per language — Microsoft JhengHei's first record reads
+    /// 微軟正黑體 — so callers matching a face by name must look at all of them, not
+    /// only [`family_name`](Self::family_name)'s first.
+    pub fn family_names(&self) -> Vec<String> {
+        self.names()
+    }
     fn names(&self) -> Vec<String> {
         let Some(f) = self.font() else { return Vec::new() };
         [skrifa::string::StringId::FAMILY_NAME, skrifa::string::StringId::TYPOGRAPHIC_FAMILY_NAME, skrifa::string::StringId::FULL_NAME]
@@ -319,10 +327,12 @@ struct Fallback {
     next: usize,
     files: usize,
     bytes: usize,
-    /// Faces of the loaded candidates, in candidate order.
+    /// Faces of the loaded candidates, in candidate order. A face found for one script
+    /// ([`Db::search_script_fallback`]) is not added: many also have Latin letters and digits, so
+    /// which text was looked up first would decide the font of every later character.
     faces: Vec<Face>,
-    /// Character → index in `faces` (None: nothing covers it).
-    by_char: HashMap<char, Option<usize>>,
+    /// Character → the face that draws it (None: nothing covers it).
+    by_char: HashMap<char, Option<Face>>,
 }
 
 /// Where a font file's bytes come from.
@@ -415,6 +425,29 @@ fn scan() -> HashMap<String, PathBuf> {
 #[cfg(not(target_arch = "wasm32"))]
 fn scan_dirs(dirs: &[PathBuf], in_order: bool) -> HashMap<String, PathBuf> {
     let mut out = HashMap::new();
+    walk_font_files(dirs, in_order, |stem, p| {
+        out.entry(stem).or_insert(p);
+    });
+    out
+}
+
+/// Every font file under `dirs` whose lower-case stem is one of `stems`, in the order
+/// [`scan_dirs`] meets them: for each stem, the file it keeps first, then those it passes over.
+#[cfg(not(target_arch = "wasm32"))]
+fn files_with_stems(dirs: &[PathBuf], in_order: bool, stems: &[String]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    walk_font_files(dirs, in_order, |stem, p| {
+        if stems.contains(&stem) {
+            out.push(p);
+        }
+    });
+    out
+}
+
+/// Gives `each` the lower-case stem and the path of every font file under `dirs`, in search
+/// order (`in_order`: a folder listed earlier first), stopping after 20 000 entries.
+#[cfg(not(target_arch = "wasm32"))]
+fn walk_font_files(dirs: &[PathBuf], in_order: bool, mut each: impl FnMut(String, PathBuf)) {
     let mut stack: Vec<PathBuf> = if in_order { dirs.iter().rev().cloned().collect() } else { dirs.to_vec() };
     let mut seen = 0usize;
     let mut visited = std::collections::HashSet::new();
@@ -426,7 +459,7 @@ fn scan_dirs(dirs: &[PathBuf], in_order: bool) -> HashMap<String, PathBuf> {
         for e in rd.flatten() {
             seen += 1;
             if seen > 20_000 {
-                return out;
+                return;
             }
             let p = e.path();
             // Linked folders are followed (font folders often are links); `first_visit` keeps a
@@ -440,11 +473,10 @@ fn scan_dirs(dirs: &[PathBuf], in_order: bool) -> HashMap<String, PathBuf> {
                 continue;
             }
             if let Some(stem) = p.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()) {
-                out.entry(stem).or_insert(p);
+                each(stem, p);
             }
         }
     }
-    out
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -761,9 +793,9 @@ impl Db {
         }
     }
 
-    /// Index in `fallback.faces` of a face of a font known to cover `c`'s script (loaded and
-    /// added on demand), if one is installed and has `c`.
-    fn search_script_fallback(&mut self, c: char) -> Option<usize> {
+    /// A face of a font known to cover `c`'s script (loaded on demand), if one is installed and
+    /// has `c`.
+    fn search_script_fallback(&mut self, c: char) -> Option<Face> {
         let names = script_fallback(c);
         if names.is_empty() {
             return None;
@@ -771,23 +803,19 @@ impl Db {
         let stems: Vec<String> = self.paths.keys().chain(self.files.keys()).cloned().collect();
         for stem in script_candidates(&stems, names).into_iter().take(MAX_SCRIPT_FILES) {
             let Some(bytes) = self.file(&stem) else { continue };
-            let Some(face) = faces(&bytes).into_iter().find(|f| f.has_glyph(c)) else { continue };
-            if let Some(i) = self.fallback.faces.iter().position(|f| f.same(&face)) {
-                return Some(i);
+            if let Some(face) = faces(&bytes).into_iter().find(|f| f.has_glyph(c)) {
+                return Some(face);
             }
-            if self.fallback.faces.len() >= MAX_FALLBACK_FACES {
-                return None;
-            }
-            self.fallback.faces.push(face);
-            return Some(self.fallback.faces.len() - 1);
         }
         None
     }
 
-    /// Index in `fallback.faces` of the first face that has `c`.
-    fn search_fallback(&mut self, c: char) -> Option<usize> {
+    /// The first face that has `c`: of the fonts for its script, then of the general candidates
+    /// in order. What was looked up before does not change the answer while the load budget
+    /// ([`MAX_LOADED_BYTES`]) lasts.
+    fn search_fallback(&mut self, c: char) -> Option<Face> {
         if let Some(r) = self.fallback.by_char.get(&c) {
-            return *r;
+            return r.clone();
         }
         let mut found = self.search_script_fallback(c);
         let mut i = 0;
@@ -795,16 +823,13 @@ impl Db {
             if i >= self.fallback.faces.len() && !self.load_next_fallback() {
                 break;
             }
-            if self.fallback.faces.get(i).is_some_and(|f| f.has_glyph(c)) {
-                found = Some(i);
-                break;
-            }
+            found = self.fallback.faces.get(i).filter(|f| f.has_glyph(c)).cloned();
             i += 1;
         }
         if self.fallback.by_char.len() >= MAX_CACHED_CHARS {
             self.fallback.by_char.clear();
         }
-        self.fallback.by_char.insert(c, found);
+        self.fallback.by_char.insert(c, found.clone());
         found
     }
 }
@@ -886,6 +911,48 @@ pub(crate) fn register_static(name: &str, bytes: &'static [u8]) {
     g.resolved.clear();
     g.fallback = Fallback::default();
     changed();
+}
+
+/// Run `f` with `face` registered under `name` as the only FONTFALLBACK font, then remove it and
+/// put the list back. Unlike [`register`], it leaves the installed-font search for missing
+/// glyphs as it is: the font that search finds for a character can depend on the characters
+/// searched since it last started over, so starting it over here would let a test running
+/// alongside draw and measure one character in different fonts.
+#[cfg(test)]
+pub(crate) fn with_fallback_face<R>(name: &str, face: &Face, f: impl FnOnce() -> R) -> R {
+    let _prefs = PREFS_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let k = key(name);
+    {
+        let mut g = lock();
+        g.files.insert(k.clone(), Arc::new(face.bytes.to_vec()));
+        g.registered.insert(k.clone());
+        g.resolved.clear();
+    }
+    // Dropped before `_prefs`, also when `f` panics, as a failing assertion does.
+    let _restore = RestoreFallback { key: k, before: fallback_fonts() };
+    set_fallback_fonts(name);
+    f()
+}
+
+/// Puts the FONTFALLBACK list back and removes the face [`with_fallback_face`] registered.
+#[cfg(test)]
+struct RestoreFallback {
+    key: String,
+    before: String,
+}
+
+#[cfg(test)]
+impl Drop for RestoreFallback {
+    fn drop(&mut self) {
+        set_fallback_fonts(&self.before);
+        {
+            let mut g = lock();
+            g.files.remove(&self.key);
+            g.registered.remove(&self.key);
+            g.resolved.clear();
+        }
+        changed();
+    }
 }
 
 /// Normalise a style font name ("arial.ttf", "Arial", "ARIALBD.TTF") to a lookup key.
@@ -1034,6 +1101,27 @@ pub fn installed_font_path(stem: &str) -> Option<PathBuf> {
     }
 }
 
+/// Every installed font file with one of these stems (as [`installed_font_path`] takes them):
+/// those in the user's font folders first, then wherever the system keeps its fonts, each in
+/// search order. The font table keeps one file per stem, the one [`installed_font_path`] gives;
+/// this also lists the files with the same stem in other folders, for a caller whose first file
+/// lacks the letters it needs. It walks the font folders again, so it is for that rare case.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn installed_font_files(stems: &[&str]) -> Vec<PathBuf> {
+    let keys: Vec<String> = stems.iter().map(|s| key(s)).collect();
+    let mut out = files_with_stems(&user_dirs(), true, &keys);
+    out.extend(files_with_stems(&system_font_dirs(), false, &keys));
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|p| seen.insert(p.clone()));
+    out
+}
+
+/// The web build has no font files.
+#[cfg(target_arch = "wasm32")]
+pub fn installed_font_files(_stems: &[&str]) -> Vec<PathBuf> {
+    Vec::new()
+}
+
 struct Prefs {
     alt: String,
     fallback: Vec<String>,
@@ -1072,10 +1160,41 @@ pub fn font_alt() -> String {
     a
 }
 
-/// Set FONTALT ("" or "." clears it).
+/// Set FONTALT ("" or "." clears it). The value it has already changes nothing, so nothing is
+/// drawn again for it.
 pub fn set_font_alt(name: &str) {
-    prefs().alt = clean_name(name);
-    changed();
+    let name = clean_name(name);
+    // Held until the change is counted, so another thread that sees the value also sees the count.
+    let mut prefs = prefs();
+    if prefs.alt != name {
+        prefs.alt = name;
+        changed();
+    }
+}
+
+/// The TrueType font FONTALT's font `name` means. It may be the full path of a font file: its file
+/// name is looked up among the fonts CADCraft found, as SHX fonts are, and nothing is read from
+/// the path itself, which a script or an AutoLISP routine can set to any folder.
+pub(crate) fn find_alt(name: &str) -> Option<Face> {
+    let native = std::path::Path::new(name).file_name().and_then(|n| n.to_str());
+    find(name)
+        .or_else(|| native.filter(|&file| file != name).and_then(find))
+        .or_else(|| file_name(name).filter(|&file| Some(file) != native).and_then(find))
+}
+
+/// The file name of `name` when it is a path, of any system.
+fn file_name(name: &str) -> Option<&str> {
+    name.rsplit_once(['/', '\\']).map(|(_, file)| file)
+}
+
+/// The fonts FONTALT names that CADCraft doesn't find, so they replace nothing. Its second name,
+/// after a comma, replaces big fonts, which only an SHX font does.
+pub fn missing_font_alt() -> Vec<String> {
+    let alt = font_alt();
+    let (main, big) = alt.split_once(',').map_or((alt.as_str(), ""), |(main, big)| (main.trim(), big.trim()));
+    let main_found = available(main) || find_alt(main).is_some();
+    let big_found = big.is_empty() || crate::shx::find(big).is_some();
+    [(main, main_found), (big, big_found)].into_iter().filter(|(_, found)| !found).map(|(name, _)| name.to_string()).collect()
 }
 
 /// FONTFALLBACK: fonts tried first for characters a text's font lacks, comma-separated.
@@ -1083,10 +1202,15 @@ pub fn fallback_fonts() -> String {
     prefs().fallback.join(", ")
 }
 
-/// Set FONTFALLBACK from a comma- or semicolon-separated list ("" or "." clears it).
+/// Set FONTFALLBACK from a comma- or semicolon-separated list ("" or "." clears it). The list it
+/// has already changes nothing, as for [`set_font_alt`].
 pub fn set_fallback_fonts(list: &str) {
-    prefs().fallback = split_list(list);
-    changed();
+    let list = split_list(list);
+    let mut prefs = prefs();
+    if prefs.fallback != list {
+        prefs.fallback = list;
+        changed();
+    }
 }
 
 /// Characters worth a fallback search (not spaces, controls or private-use code points).
@@ -1121,14 +1245,10 @@ fn fallback_shared(c: char) -> Option<Face> {
         let p = prefs();
         (p.fallback.clone(), p.alt.clone())
     };
-    for n in list.iter().chain(std::iter::once(&alt)) {
-        if let Some(f) = find(n).filter(|f| f.has_glyph(c)) {
-            return Some(f);
-        }
+    if let Some(f) = list.iter().filter_map(|n| find(n)).chain(std::iter::once_with(|| find_alt(&alt)).flatten()).find(|f| f.has_glyph(c)) {
+        return Some(f);
     }
-    let mut g = lock();
-    let i = g.search_fallback(c)?;
-    g.fallback.faces.get(i).cloned()
+    lock().search_fallback(c)
 }
 
 /// A glyph outline in font units (at 1000 units per em), flattened, plus its advance and the
@@ -1538,6 +1658,39 @@ fn advance(g: &GlyphOutline, c: char, h: f64, wf: f64) -> f64 {
     stand_in.unwrap_or(g.advance * h / g.cap * wf)
 }
 
+/// The pen position at which to draw mark glyph `g` of `c`, its font units scaled by `scale` and
+/// width factor `wf`, on `base`, the span of the character it is drawn on ([`mark_x`]).
+pub(crate) fn mark_origin_x(g: &GlyphOutline, c: char, base: (f64, f64), scale: f64, wf: f64) -> f64 {
+    let k = scale * wf;
+    let ink = (!g.bounds.is_empty()).then_some((g.bounds.min.x * k, g.bounds.max.x * k));
+    mark_x(c, ink, base)
+}
+
+/// The pen position at which combining mark `c` from a fallback font is drawn on `base`, the
+/// span of the character before it, its start first. `ink` is the x extent of its ink from its
+/// pen position as drawn, its font's left edge first (`None`: it has none). A combining mark
+/// takes no width (The Unicode Standard, section 5.13), and one from a fallback font comes from
+/// another font than its letter, so its font's advance and ink position, zero width or not, don't
+/// say where the letter is: it is drawn within the letter's span. It is centred on it, unless its
+/// Canonical_Combining_Class (UAX #44; class names in the UCD's PropertyValueAliases.txt) puts it
+/// at a side: one at the letter's left (Attached_Below_Left, Below_Left, Left, Above_Left) starts
+/// its ink at the letter's start, and one at its right (Attached_Above_Right, Below_Right, Right,
+/// Above_Right), such as COMBINING HORN, ends its ink at the letter's end, so neither reaches the
+/// character beside the letter.
+pub(crate) fn mark_x(c: char, ink: Option<(f64, f64)>, base: (f64, f64)) -> f64 {
+    let (left, right) = ink.unwrap_or_default();
+    match harfrust::unicode::combining_class(u32::from(c)) {
+        200 | 218 | 224 | 228 => base.0 - left,
+        216 | 222 | 226 | 232 => base.1 - right,
+        _ => (base.0 + base.1) / 2.0 - (left + right) / 2.0,
+    }
+}
+
+/// Whether `c`, drawn as `g`, is a combining mark from a fallback font rather than from `face`.
+fn fallback_mark(face: &Face, g: &GlyphOutline, c: char) -> bool {
+    g.mapped && crate::bidi::is_mark(c) && g.face.as_ref().is_some_and(|f| !f.same(face))
+}
+
 /// The [`crate::TextGlyph`] of a glyph placed like [`place_glyph`] does (its outline index is
 /// set when it is added). `None` for the missing-glyph shape.
 pub(crate) fn text_glyph(g: &GlyphOutline, c: char, x: f64, h: f64, wf: f64, shear: f64) -> Option<crate::TextGlyph> {
@@ -1630,15 +1783,26 @@ pub(crate) fn shape_dir_with(
     // outline, and a short repeated string copies it per occurrence, so cap the total geometry
     // kept in the Shaped result (CWE-400). Advances still accumulate so the width stays sensible.
     let mut points_left: usize = MAX_SHAPED_POINTS;
+    // The span of the last character that took width and isn't itself a mark, which a combining
+    // mark is drawn on.
+    let mut base: Option<(f64, f64)> = None;
     for (c, under, over) in crate::decode_controls(s) {
         if crate::bidi::is_format_control(c) {
             continue;
         }
         let (g, shown) = glyph_or_fallback(face, c, fallback);
+        if let Some(b) = base.filter(|_| fallback_mark(face, &g, c)) {
+            let at = mark_origin_x(&g, c, b, h / g.cap, wf);
+            if let Some(contours) = place_glyph_budgeted(&g, at, h, wf, shear, &mut points_left) {
+                out.push_glyph(contours, text_glyph(&g, shown, at, h, wf, shear));
+            }
+            continue;
+        }
         if !g.mapped
             && let Some(adv) = crate::draw_stroke_stand_in(&mut out, c, x, h, wf, shear, &mut points_left)
         {
             spans.push((x, x + adv, under, over));
+            base = Some((x, x + adv));
             x += adv;
             continue;
         }
@@ -1650,6 +1814,9 @@ pub(crate) fn shape_dir_with(
         }
         let adv = advance(&g, c, h, wf);
         spans.push((x, x + adv, under, over));
+        if !crate::bidi::is_mark(c) {
+            base = Some((x, x + adv));
+        }
         x += adv;
     }
     out.strokes.extend(crate::decorations(&spans, h));
@@ -1671,11 +1838,19 @@ pub(crate) fn width_with(face: &Face, s: &str, height: f64, width_factor: f64, f
         return Some(sh.width);
     }
     let wf = if width_factor.is_finite() && width_factor.abs() > 1e-6 { width_factor } else { 1.0 };
+    // A combining mark from a fallback font takes no width once there is a base to draw it on: as in
+    // `shape`, a character that isn't a mark, or one the stroke font stands in for.
+    let mut based = false;
     Some(
         crate::decode_controls(s)
             .iter()
             .filter(|(c, _, _)| !crate::bidi::is_format_control(*c))
-            .map(|(c, _, _)| advance(&glyph_or_fallback(face, *c, fallback).0, *c, height, wf))
+            .filter_map(|(c, _, _)| {
+                let g = glyph_or_fallback(face, *c, fallback).0;
+                let rides = based && fallback_mark(face, &g, *c);
+                based |= !crate::bidi::is_mark(*c) || (!g.mapped && crate::stroke_stand_in_advance(*c, height, wf).is_some());
+                (!rides).then(|| advance(&g, *c, height, wf))
+            })
             .sum(),
     )
 }
@@ -1780,6 +1955,29 @@ mod family_tests {
         let family = db.face_names("face").and_then(|n| n.family.clone());
         assert_eq!(family.as_deref(), Some("Face Family"), "the names are read from the file");
         assert!(db.files.is_empty() && db.loaded_bytes == 0);
+    }
+
+    /// Which font draws a character is the same whatever was looked up before it: a font found
+    /// for an Arabic letter, which also has digits, does not take the digits from the wide-coverage
+    /// font the general search tries first.
+    #[test]
+    fn a_fallback_does_not_depend_on_earlier_lookups() {
+        let (arabic, digit) = ('\u{0633}', '5');
+        let vazirmatn = crate::complex::tests::font_mapping(&[arabic, digit]).bytes;
+        let cjk = crate::complex::tests::font_mapping(&[digit]).bytes;
+        let font_of = |asked: &[char], c: char| {
+            let mut db = Db::default();
+            db.files.insert("vazirmatn-regular".into(), vazirmatn.clone());
+            db.files.insert("notosanscjk-regular".into(), cjk.clone());
+            for a in asked {
+                let _ = db.search_fallback(*a);
+            }
+            db.search_fallback(c).map(|f| f.bytes)
+        };
+        for asked in [&[][..], &[arabic], &[digit], &[arabic, digit], &[digit, arabic]] {
+            assert!(font_of(asked, digit).is_some_and(|b| Arc::ptr_eq(&b, &cjk)), "the digit after {asked:?}");
+            assert!(font_of(asked, arabic).is_some_and(|b| Arc::ptr_eq(&b, &vazirmatn)), "the Arabic letter after {asked:?}");
+        }
     }
 
     /// A family name is read past name records that read as blank: an empty Unicode-platform
@@ -2095,6 +2293,105 @@ mod geometry_budget_tests {
         assert!((width_with(&primary, "%%c", 10.0, 1.0, &fb).expect("measures") - expected_w).abs() < 1e-9);
     }
 
+    /// A combining mark the text's font lacks, from a fallback font that gives it a width of its
+    /// own with its ink right of its origin (a font that leaves marks to a shaper), is centred on
+    /// the letter before it and adds no width, measured or drawn (#5377).
+    #[test]
+    fn a_fallback_mark_sits_on_its_letter() {
+        let primary = synthetic_face(&[('l', 500)]);
+        let mark = synthetic_face(&[('\u{301}', 1000)]);
+        let fb = |c: char| (c == '\u{301}').then(|| mark.clone());
+        let letter = shape_dir_with(&primary, "l", 10.0, 1.0, 0.0, None, &fb).expect("shapes");
+        let marked = shape_dir_with(&primary, "l\u{301}", 10.0, 1.0, 0.0, None, &fb).expect("shapes");
+        let accent = marked.glyphs.get(1).map(|g| Bounds2::from_points(g.iter().flatten().copied())).unwrap_or_default();
+        assert!(!accent.is_empty(), "the mark is drawn");
+        let mid = (accent.min.x + accent.max.x) / 2.0;
+        assert!(mid > 0.0 && mid < letter.width, "the mark ({accent:?}) is over the letter (0 to {})", letter.width);
+        assert!((marked.width - letter.width).abs() < 1e-9, "the mark adds no width");
+        assert!((width_with(&primary, "l\u{301}", 10.0, 1.0, &fb).expect("measures") - marked.width).abs() < 1e-9);
+    }
+
+    /// A combining mark that attaches to the right of its letter, as COMBINING HORN does on o and
+    /// u in decomposed Vietnamese, keeps that side when it comes from a fallback font, whether or
+    /// not its font gives it a width: it is drawn in the right of the letter, within its span, so
+    /// it doesn't run into the character after it. It adds no width (#5377).
+    #[test]
+    fn a_fallback_mark_attached_right_keeps_its_side() {
+        // U+031B has Canonical_Combining_Class 216, Attached_Above_Right (UCD DerivedCombiningClass.txt).
+        // The letters are wider than the mark's ink, so the side it is drawn at shows.
+        let primary = synthetic_face(&[('o', 1000), ('n', 1000)]);
+        let ink = |sh: &crate::Shaped, i: usize| sh.glyphs.get(i).map(|g| Bounds2::from_points(g.iter().flatten().copied())).unwrap_or_default();
+        for advance in [1000, 0] {
+            // With no width, its font hangs its ink from the pen after its letter, left of its origin.
+            let mark = synthetic_face_at(&[('\u{31B}', advance)], if advance > 0 { 0 } else { -250 });
+            let fb = |c: char| (c == '\u{31B}').then(|| mark.clone());
+            let letter = shape_dir_with(&primary, "o", 10.0, 1.0, 0.0, None, &fb).expect("shapes").width;
+            let plain = shape_dir_with(&primary, "on", 10.0, 1.0, 0.0, None, &fb).expect("shapes");
+            let marked = shape_dir_with(&primary, "o\u{31B}n", 10.0, 1.0, 0.0, None, &fb).expect("shapes");
+            let (horn, n) = (ink(&marked, 1), ink(&marked, 2));
+            assert!(!horn.is_empty() && !n.is_empty(), "advance {advance}: the mark and the n are drawn");
+            assert!(horn.min.x > -1e-9 && horn.max.x < letter + 1e-9, "advance {advance}: the horn ({horn:?}) leaves the letter (0 to {letter})");
+            assert!(horn.max.x < n.min.x + 1e-9, "advance {advance}: the horn ({horn:?}) runs into the n ({n:?})");
+            assert!(horn.min.x > letter - horn.max.x, "advance {advance}: the horn ({horn:?}) isn't at the right of the letter (0 to {letter})");
+            assert!((marked.width - plain.width).abs() < 1e-9, "advance {advance}: the mark adds no width");
+            assert!((width_with(&primary, "o\u{31B}n", 10.0, 1.0, &fb).expect("measures") - marked.width).abs() < 1e-9);
+        }
+    }
+
+    /// A combining mark that attaches to the left of its letter, from a fallback font, is drawn in
+    /// the left of the letter, within its span, so it doesn't run into the character before it,
+    /// whether or not its font gives it a width. It adds no width (#5377).
+    #[test]
+    fn a_fallback_mark_on_the_left_keeps_its_side() {
+        // U+1DFA has Canonical_Combining_Class 218, Below_Left (UCD DerivedCombiningClass.txt).
+        // The letters are wider than the mark's ink, so the side it is drawn at shows.
+        let primary = synthetic_face(&[('x', 1000), ('o', 1000)]);
+        for advance in [1000, 0] {
+            let mark = synthetic_face_at(&[('\u{1DFA}', advance)], if advance > 0 { 0 } else { -250 });
+            let fb = |c: char| (c == '\u{1DFA}').then(|| mark.clone());
+            let start = shape_dir_with(&primary, "x", 10.0, 1.0, 0.0, None, &fb).expect("shapes").width;
+            let plain = shape_dir_with(&primary, "xo", 10.0, 1.0, 0.0, None, &fb).expect("shapes");
+            let marked = shape_dir_with(&primary, "xo\u{1DFA}", 10.0, 1.0, 0.0, None, &fb).expect("shapes");
+            let end = plain.width;
+            let dot = marked.glyphs.get(2).map(|g| Bounds2::from_points(g.iter().flatten().copied())).unwrap_or_default();
+            assert!(!dot.is_empty(), "advance {advance}: the mark is drawn");
+            assert!(dot.min.x > start - 1e-9 && dot.max.x < end + 1e-9, "advance {advance}: the dot ({dot:?}) leaves the letter ({start} to {end})");
+            assert!(end - dot.max.x > dot.min.x - start, "advance {advance}: the dot ({dot:?}) isn't at the left of the letter ({start} to {end})");
+            assert!((marked.width - plain.width).abs() < 1e-9, "advance {advance}: the mark adds no width");
+        }
+    }
+
+    /// A combining mark from a fallback font after one the text's font draws with no width is
+    /// still drawn on the letter, not on that mark (#5377).
+    #[test]
+    fn a_fallback_mark_after_a_native_mark_sits_on_the_letter() {
+        let primary = synthetic_face(&[('l', 500), ('\u{323}', 0)]);
+        let mark = synthetic_face(&[('\u{301}', 1000)]);
+        let fb = |c: char| (c == '\u{301}').then(|| mark.clone());
+        let accent = |s: &str| {
+            let sh = shape_dir_with(&primary, s, 10.0, 1.0, 0.0, None, &fb).expect("shapes");
+            sh.glyphs.last().map(|g| Bounds2::from_points(g.iter().flatten().copied())).unwrap_or_default()
+        };
+        let (alone, after) = (accent("l\u{301}"), accent("l\u{323}\u{301}"));
+        assert!(!alone.is_empty() && !after.is_empty(), "the mark is drawn");
+        let mid = |b: Bounds2| (b.min.x + b.max.x) / 2.0;
+        assert!((mid(after) - mid(alone)).abs() < 1e-9, "the mark ({after:?}) moved from where it sits on the letter alone ({alone:?})");
+    }
+
+    /// Combining marks with no letter before them have nothing to be drawn on: they are measured
+    /// with the widths they are drawn with.
+    #[test]
+    fn marks_without_a_letter_are_measured_as_drawn() {
+        let primary = synthetic_face(&[('l', 500), ('\u{323}', 300)]);
+        let mark = synthetic_face(&[('\u{301}', 1000)]);
+        let fb = |c: char| (c == '\u{301}').then(|| mark.clone());
+        for s in ["\u{301}\u{301}", "\u{323}\u{301}"] {
+            let shaped = shape_dir_with(&primary, s, 10.0, 1.0, 0.0, None, &fb).expect("shapes").width;
+            let measured = width_with(&primary, s, 10.0, 1.0, &fb).expect("measures");
+            assert!((measured - shaped).abs() < 1e-9, "{s:?}: width {measured}, shaped {shaped}");
+        }
+    }
+
     #[test]
     fn stroke_stand_in_respects_point_budget() {
         let face = synthetic_face(&[('A', 500)]);
@@ -2111,6 +2408,12 @@ mod geometry_budget_tests {
 /// Build a minimal TrueType face mapping each `(char, advance)` pair (plus `.notdef` at gid 0).
 #[cfg(test)]
 pub(crate) fn synthetic_face(entries: &[(char, u16)]) -> Face {
+    synthetic_face_at(entries, 0)
+}
+
+/// [`synthetic_face`] with each mapped glyph's ink starting `ink_x` font units from its origin.
+#[cfg(test)]
+pub(crate) fn synthetic_face_at(entries: &[(char, u16)], ink_x: i16) -> Face {
     fn push_u16(v: &mut Vec<u8>, x: u16) {
         v.extend_from_slice(&x.to_be_bytes());
     }
@@ -2146,7 +2449,7 @@ pub(crate) fn synthetic_face(entries: &[(char, u16)]) -> Face {
 
     let num_glyphs = u16::try_from(1 + entries.len()).unwrap_or(1);
     let notdef = glyph_rect(&[(0, 0), (500, 0), (500, 800), (0, 800)]);
-    let tri = glyph_rect(&[(0, 0), (250, 800), (500, 0)]);
+    let tri = glyph_rect(&[(ink_x, 0), (ink_x + 250, 800), (ink_x + 500, 0)]);
     let mut glyf = Vec::new();
     let mut loca = Vec::new();
     push_u16(&mut loca, 0);
@@ -2180,7 +2483,9 @@ pub(crate) fn synthetic_face(entries: &[(char, u16)]) -> Face {
     push_i16(&mut hmtx, 0);
     for (_, adv) in entries {
         push_u16(&mut hmtx, *adv);
-        push_i16(&mut hmtx, 0);
+        // The left side bearing is the glyph's x minimum (at most 0, as `glyph_rect` gives it),
+        // else a renderer moves the ink to make them agree.
+        push_i16(&mut hmtx, ink_x.min(0));
     }
 
     let mut sorted: Vec<(u32, u32)> = entries.iter().enumerate().map(|(i, (c, _))| (u32::from(*c), u32::try_from(i + 1).unwrap_or(1))).collect();
@@ -2276,6 +2581,15 @@ mod local_cache_tests {
         let before = generation();
         set_fallback_fonts("cadcraft-generation-fallback.ttf");
         assert_ne!(generation(), before, "FONTFALLBACK");
+        // The same values again move nothing. Another test may register a font just then, so one
+        // quiet try is enough.
+        let quiet = (0..100).any(|_| {
+            let before = generation();
+            set_font_alt("cadcraft-generation-alt.ttf");
+            set_fallback_fonts("cadcraft-generation-fallback.ttf");
+            generation() == before
+        });
+        assert!(quiet, "settings that stay as they are");
         let before = generation();
         register(name, Vec::new());
         assert_ne!(generation(), before, "a registered font");
@@ -2367,6 +2681,26 @@ mod scan_tests {
         let found = scan_dirs(&[other.clone(), looped.clone()], false);
         std::fs::remove_dir_all(&root).unwrap();
         assert!(found.contains_key("a") && found.contains_key("b"), "{found:?}");
+    }
+
+    /// The font table keeps one file per stem; every file with a stem is listed, the one it keeps
+    /// first, then the one with the same stem in a later folder.
+    #[test]
+    fn every_file_with_a_stem_is_listed_after_the_one_the_table_keeps() {
+        let root = std::env::temp_dir().join(format!("cadcraft-font-stems-{}", std::process::id()));
+        let (first, second) = (root.join("first"), root.join("second"));
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        for dir in [&first, &second] {
+            std::fs::write(dir.join("Same.ttf"), b"").unwrap();
+        }
+        std::fs::write(second.join("Other.ttf"), b"").unwrap();
+        let dirs = [first.clone(), second.clone()];
+        let kept = scan_dirs(&dirs, true);
+        let listed = files_with_stems(&dirs, true, &["same".to_string()]);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(listed, [first.join("Same.ttf"), second.join("Same.ttf")]);
+        assert_eq!(kept.get("same"), listed.first());
     }
 }
 

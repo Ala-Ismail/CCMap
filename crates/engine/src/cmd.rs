@@ -20,6 +20,7 @@ mod gripcmds;
 mod griphot;
 pub(crate) mod groups;
 pub(crate) mod hatch;
+mod hyperlink;
 mod image;
 pub use image::adjust::{ImageAdjust, ImageSettings};
 pub(crate) mod inquiry;
@@ -27,6 +28,10 @@ pub use inquiry::hatch_area;
 pub mod interface;
 mod layer;
 pub(crate) use layer::valid_name as valid_layer_name;
+pub(crate) use layer::{
+    LayerKeys, drop_xdata_respellings, ensure_kept_xdata_layers, ensure_xdata_layers, free_detached_xdata_layers, gone_xdata_layer,
+    respell_xdata_layers, unusable_xdata_layer,
+};
 mod layout;
 pub(crate) use layout::parse_scale;
 mod lisp;
@@ -41,6 +46,7 @@ pub use modify::applied_scale_factor;
 mod modify2;
 mod mtext_opts;
 mod overkill;
+pub(crate) mod own_undo;
 mod pline_opts;
 pub mod plotstyle_folder;
 pub mod plotters;
@@ -48,10 +54,16 @@ pub(crate) mod props;
 pub use blocks::library::{clear_library_cache, list_library, read_library_file};
 pub use dimstyle_cli::usable_dim_style_name;
 pub use draw2::breakline::BreaklineOptions;
+pub use draw2::mline::{mline_style_in_use, usable_mline_style_name};
+pub use hyperlink::{LinkTarget, go_to_place, link_target, link_target_of};
+pub use image::is_image_ext;
 pub use layer::state_is_applied as layer_state_is_applied;
+pub use layer::walk::{LayerWalk, WalkLayer};
 pub(crate) use props::UNIT_RANGES;
 pub use props::{MatchProps, text_styles_in_use};
 pub(crate) use props::{current_color_value, set_current_color_value};
+mod paste_special;
+pub use paste_special::{PasteAs, paste_formats, picture_before_text, text_lines as pasted_text_lines};
 mod qselect;
 mod selecttools;
 mod settings;
@@ -69,6 +81,7 @@ mod ucs;
 mod utility;
 pub(crate) mod view;
 pub use view::WHEEL_NOTCH;
+mod xdata_links;
 
 pub mod curves;
 pub mod helpers;
@@ -96,6 +109,9 @@ pub struct CommandSpec {
     pub shortcut: Option<&'static str>,
     pub aliases: &'static [&'static str],
     pub params: &'static str,
+    /// The top-level names `run` reads from its parameters: [`Session::execute`] refuses any
+    /// other. `None` = not listed yet, so a name the command does not take is ignored.
+    pub takes: Option<&'static [&'static str]>,
     pub enabled: Enabled,
     pub run: Run,
     pub undoable: bool,
@@ -116,6 +132,7 @@ impl CommandSpec {
             shortcut: None,
             aliases: &[],
             params: "",
+            takes: None,
             enabled: has_doc,
             run,
             undoable: true,
@@ -138,6 +155,11 @@ impl CommandSpec {
     }
     pub const fn params(mut self, p: &'static str) -> Self {
         self.params = p;
+        self
+    }
+    /// Lists every top-level parameter name the command reads, so that a misspelt one is refused.
+    pub const fn takes(mut self, names: &'static [&'static str]) -> Self {
+        self.takes = Some(names);
         self
     }
     pub const fn enabled(mut self, e: Enabled) -> Self {
@@ -164,6 +186,15 @@ impl CommandSpec {
     pub const fn report_only_if(mut self, f: Reports) -> Self {
         self.report_only = f;
         self
+    }
+    /// Refuses a parameter name the command does not take, when it lists those it does.
+    pub(crate) fn check_names(&self, p: &Value) -> Result<()> {
+        if let (Some(takes), Some(obj)) = (self.takes, p.as_object())
+            && let Some(k) = obj.keys().find(|k| !takes.contains(&k.as_str()))
+        {
+            return Err(bad(self.id, format!("unknown parameter `{k}`; the parameters are {}", takes.join(", "))));
+        }
+        Ok(())
     }
     pub fn info(&self, s: &Session) -> CommandInfo {
         let e = (self.enabled)(s);
@@ -215,6 +246,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(file::alias_specs());
         v.extend(audit::specs());
         v.extend(edit::specs());
+        v.extend(paste_special::specs());
         v.extend(qselect::specs());
         v.extend(selecttools::specs());
         v.extend(view::specs());
@@ -244,6 +276,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(exchange::specs());
         v.extend(image::specs());
         v.extend(props::specs());
+        v.extend(hyperlink::specs());
         v.extend(inquiry::specs());
         v.extend(settings::specs());
         v.extend(options::specs());
@@ -266,7 +299,8 @@ pub fn find_command(id: &str) -> Option<&'static CommandSpec> {
 }
 
 /// Resolve a typed name or alias (AutoCAD-style short names such as `L`, `C`, `PL`) to an id.
-/// Command names win; the user's aliases (ALIASEDIT, REINIT) come before the built-in ones.
+/// Command names win; the user's aliases (ALIASEDIT, REINIT) come before the built-in ones, and a
+/// built-in alias the user turned off resolves to nothing.
 pub fn resolve_alias(name: &str) -> String {
     let l = name.to_ascii_lowercase();
     if find_command(&l).is_some() {
@@ -275,7 +309,15 @@ pub fn resolve_alias(name: &str) -> String {
     if let Some(id) = file::user_alias(&l) {
         return id;
     }
-    command_specs().iter().find(|c| c.aliases.iter().any(|a| a.eq_ignore_ascii_case(&l))).map(|c| c.id.to_string()).unwrap_or(l)
+    if file::built_in_alias_off(&l) {
+        return l;
+    }
+    built_in_alias(&l).map(|c| c.id.to_string()).unwrap_or(l)
+}
+
+/// The command CADCraft gives the alias `name`, in any case: the first one that lists it.
+fn built_in_alias(name: &str) -> Option<&'static CommandSpec> {
+    command_specs().iter().find(|c| c.aliases.iter().any(|a| a.eq_ignore_ascii_case(name)))
 }
 
 // ---------- param helpers ----------
