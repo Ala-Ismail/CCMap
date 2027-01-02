@@ -29,7 +29,7 @@ serde_json = { workspace = true }
 log = { workspace = true }
 chrono = { workspace = true }
 image = { workspace = true }
-ehttp = "0.7.1"
+ehttp = "0.8.0"
 web-time = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
